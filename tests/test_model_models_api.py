@@ -1268,3 +1268,31 @@ def test_models_uses_current_saved_configuration_after_hot_rebuild(models_env, m
     assert env.manager.saved == [] and env.manager.config == current
     assert env.plugin.plugin_cfg == initial
 
+
+def test_connection_form_no_longer_exposes_model_or_supports_edit_fields():
+    """服务商页只留连接与网络设置：模型写在模型目录行里，改图能力由接口类型决定。"""
+    for template in S.template_catalog():
+        assert "model" not in template["fields"], template["key"]
+        assert "supports_edit" not in template["fields"], template["key"]
+        assert "model" not in (template.get("field_overrides") or {}), template["key"]
+    fields = S.field_meta()
+    assert "model" not in fields
+    assert "supports_edit" not in fields
+    for key in ("openai_images", "openai_chat", "openai_full_url_images", "agnes_video", "tensorart_tams"):
+        assert "model" not in S.provider_defaults(key)
+
+
+def test_legacy_connection_model_value_survives_a_save_without_the_field():
+    """旧配置里残留的连接级 model 原样保留，页面看不到这个字段也不会把它清掉。"""
+    provider = S.provider_defaults("openai_images")
+    provider.update(
+        id="legacy",
+        base_url=_ROOT,
+        api_keys=[_KEY_A],
+        model="legacy-model",
+        models=[{"model": "row-model", "name": ""}],
+    )
+    normalized = S.normalize_provider(provider, 0)
+    assert normalized["model"] == "legacy-model"
+    assert [row["model"] for row in normalized["models"]] == ["row-model"]
+

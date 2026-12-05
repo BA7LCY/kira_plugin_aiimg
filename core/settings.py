@@ -58,9 +58,7 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
         "fields": (
             "base_url",
             "api_keys",
-            "model",
             "default_size",
-            "supports_edit",
             "generate_request_mode",
             "edit_request_mode",
             "async_mode",
@@ -82,7 +80,6 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
         "fields": (
             "base_url",
             "api_keys",
-            "model",
             "default_size",
             "prompt_template",
             "generate_request_mode",
@@ -104,7 +101,6 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
             "full_generate_url",
             "full_edit_url",
             "api_keys",
-            "model",
             "edit_model",
             "default_size",
             "generate_request_mode",
@@ -129,7 +125,6 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
             "label",
             "base_url",
             "api_keys",
-            "model",
             "mode",
             "seconds",
             "size",
@@ -145,7 +140,6 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
         "field_overrides": {
             "base_url": {"label": "API 地址"},
             "api_keys": {"label": "API Key"},
-            "model": {"label": "模型 ID"},
             "max_retries": {
                 "label": "查询临时错误重试次数",
                 "hint": "只重试查询，不重新创建结果不明的任务，默认 3。",
@@ -167,9 +161,7 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
         "fields": (
             "base_url",
             "api_keys",
-            "model",
             "default_size",
-            "supports_edit",
             "tams",
             "balance_app_id",
             "balance_login_token",
@@ -186,11 +178,6 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
                 "label": "TAMS API 地址",
                 "hint": "填写 TAMS API 根地址，不是 OpenAI 兼容接口地址。",
                 "example": "",
-            },
-            "model": {
-                "label": "图片默认模型",
-                "hint": "只用于图片任务；工作流可自行指定模型。视频默认模型填写在 TAMS JSON 的 video_model 中。",
-                "fetch_models": False,
             },
             "max_concurrent": {
                 "hint": "图片与视频共用这个服务商的并发上限，0 表示不限制。",
@@ -289,27 +276,16 @@ FIELD_META: dict[str, dict[str, Any]] = {
         "hint": "一行一个。填多个时会轮流使用，某个密钥失败会换下一个。",
         "example": "sk-xxxx\nsk-yyyy",
     },
-    "model": {
-        "label": "模型名",
-        "type": "text",
-        "hint": "按服务商文档填写，也可以点右边的「获取模型」。",
-        "required": True,
-    },
     "edit_model": {
         "label": "改图模型",
         "type": "text",
-        "hint": "改图要用另一个模型时才填，留空沿用上面的模型名。",
+        "hint": "改图要换另一个模型时才填，留空就用模型目录里的模型。",
     },
     "default_size": {
         "label": "默认画幅",
         "type": "text",
         "hint": "可写 1024x1024、4K 或 3:4 4K。留空用设置里的默认输出。",
         "example": "1024x1024",
-    },
-    "supports_edit": {
-        "label": "支持改图",
-        "type": "switch",
-        "hint": "服务商不能改图就关掉，改图请求会自动交给链路上的下一家。",
     },
     "extra_body": {
         "label": "额外参数",

@@ -41,12 +41,15 @@ def test_tams_defaults_and_metadata_are_independent_of_agnes():
     assert template["kind"] == "image_video"
     assert template["capabilities"] == ["image", "video"]
     assert REQUIRED_FIELDS[template["key"]] == ("base_url", "api_keys")
-    assert {"model", "tams", "supports_edit", "max_concurrent"} <= set(template["fields"])
+    assert {"tams", "max_concurrent"} <= set(template["fields"])
+    # 1.0 之后连接不再有「模型名」和「支持改图」：模型写在模型目录行里，
+    # 能不能改图由接口类型决定，所以这两项不再出现在表单字段里。
+    assert "model" not in template["fields"]
+    assert "supports_edit" not in template["fields"]
     assert all(field in fields for field in template["fields"])
-    assert template["field_overrides"]["model"]["fetch_models"] is False
     assert fields["tams"]["type"] == "json"
     assert json.loads(fields["tams"]["example"]) == {"video_model": ""}
-    assert defaults["model"] == ""
+    assert "model" not in defaults
     assert defaults["tams"] == {}
     # 0.15.0 连接不再自带模型，新连接从空模型行开始。
     assert defaults["models"] == []

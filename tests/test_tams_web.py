@@ -44,6 +44,8 @@ _SCENARIOS = r"""
       paramButtons: card.querySelectorAll('[data-action="model-row-params"]').length,
       fillButtons: card.querySelectorAll('[data-action="tams-fill-template"]').length,
       rowCount: card.querySelectorAll('.model-row-item').length,
+      legacyFields: card.querySelectorAll(
+        '[data-provider-field="model"], [data-provider-field="supports_edit"]').length,
     };
   } else if (input.op === 'rowparams') {
     root('view').append(renderModelRows(provider));
@@ -122,6 +124,8 @@ def test_tams_connection_page_keeps_params_in_model_rows_only():
     assert result["paramButtons"] == 1
     assert result["rowCount"] == 1
     assert result["fillButtons"] == 0
+    # 连接上旧的「模型名」和「支持改图」已删除：即使配置里还留着旧值也不渲染。
+    assert result["legacyFields"] == 0
 
 
 def test_tams_row_params_toggle_shows_jsonc_textarea():
@@ -133,6 +137,15 @@ def test_tams_row_params_toggle_shows_jsonc_textarea():
     assert "steps" in result["value"]
 
 
+@pytest.mark.parametrize(
+    "template_key",
+    ["openai_images", "openai_chat", "openai_full_url_images", "agnes_video", "tensorart_tams"],
+)
+def test_connection_form_never_renders_model_name_or_supports_edit(template_key):
+    result = _run("page", provider={"template_key": template_key, "models": []})
+    assert result["legacyFields"] == 0
+
+
 def test_switching_away_from_tams_keeps_connection_fields_and_stale_params():
     result = _run("switch")
     assert result["id"] == "tams"
@@ -140,8 +153,8 @@ def test_switching_away_from_tams_keeps_connection_fields_and_stale_params():
     assert result["base_url"] == "https://tams.example.test"
     assert result["api_keys"] == ["masked-key"]
     assert result["proxy_url"] == "http://proxy.example.test"
-    # 换模板后连接级旧模型字段只剩默认空值，模型行与旧 TAMS 参数继续跟着连接走。
-    assert "model" in result and not result["model"]
+    # 换模板后连接级不再有「模型名」字段：模型写在模型行里，旧 TAMS 参数继续跟着连接走。
+    assert "model" not in result
     assert "tams" in result
     assert result["models"] == []
 
