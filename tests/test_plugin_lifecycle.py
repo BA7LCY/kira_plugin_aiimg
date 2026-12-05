@@ -713,7 +713,9 @@ async def test_api_config_returns_editable_payload(plugin_module, tmp_path):
     assert payload["sections"]["section_queue"]["fields"]["max_running"]["type"] == "integer"
     assert payload["features"][0]["key"] == "generate_image"
     assert payload["required"]["openai_images"] == ["base_url"]
-    assert "gpt-image-1" not in payload["provider_defaults"]["openai_images"]["model"]
+    # 连接上不再有「模型名」字段：新连接从空模型行开始，模型写在模型目录里。
+    assert "model" not in payload["provider_defaults"]["openai_images"]
+    assert payload["provider_defaults"]["openai_images"]["models"] == []
     assert payload["status"]["image_providers"] == ["p1"]
     assert payload["status"]["ready"] is False
 
