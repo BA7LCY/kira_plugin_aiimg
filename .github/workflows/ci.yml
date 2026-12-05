@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  python:
+    name: python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            python -m pip install -r requirements.txt
+          fi
+          if [ -f requirements-dev.txt ]; then
+            python -m pip install -r requirements-dev.txt
+          fi
+          # 本仓 requirements.txt 只放运行时依赖，测试工具单独装，否则下面的 pytest / ruff 会缺。
+          # pytest.ini 设了 asyncio_mode = auto，没有 pytest-asyncio 时全部异步用例都会报错。
+          python -m pip install pytest pytest-asyncio ruff
+
+      - name: Compile check
+        run: python -m compileall -q core main.py
+
+      - name: Lint
+        run: python -m ruff check --select F,E9,B core main.py
+
+      - name: Test
+        run: python -m pytest -q
+
+  node:
+    name: node 20
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Syntax check web scripts
+        run: |
+          for f in web/app.js web/studio.js web/icons.js; do
+            if [ -f "$f" ]; then
+              echo "node --check $f"
+              node --check "$f"
+            else
+              echo "skip $f: 文件不存在"
+            fi
+          done

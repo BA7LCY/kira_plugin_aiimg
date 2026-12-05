@@ -1,0 +1,528 @@
+{
+  "welcome_info": {
+    "type": "info",
+    "name": "配置入口",
+    "hint": "推荐在 WebUI 修改配置：那里有服务商编辑、链路排序、任务和画廊。这个页面只保留基础开关，改完请回 WebUI 确认。",
+    "level": "info"
+  },
+  "section_access": {
+    "type": "section",
+    "name": "访问控制",
+    "collapsed": true,
+    "fields": {
+      "whitelist": {
+        "type": "textarea",
+        "name": "用户白名单",
+        "default": "",
+        "note": "一行一个用户 ID；可写 123456 或 qq:123456 来限定平台。不接受群 ID 或会话 ID。同一用户在任何群都能使用插件；命中此名单不授予人物权限，人物仍按各自允许名单判断。留空不限制插件使用，但不会开放人物库。"
+      },
+      "whitelist_tip": {
+        "type": "info",
+        "name": " ",
+        "hint": "一行一个用户 ID；可写 123456 或 qq:123456 来限定平台。不接受群 ID 或会话 ID。同一用户在任何群都能使用插件；命中此名单不授予人物权限，人物仍按各自允许名单判断。留空不限制插件使用，但不会开放人物库。",
+        "level": "info"
+      },
+      "session_scope": {
+        "type": "switch",
+        "name": "会话隔离",
+        "default": true,
+        "note": "打开时，群聊里只能取用这个群画过的图，私聊里只能取用自己的；防止 A 群的东西出现在 B 群。关掉则不限会话，任何人都能拿到任何会话的记录。"
+      }
+    }
+  },
+  "section_features": {
+    "type": "section",
+    "name": "功能开关与默认值",
+    "collapsed": true,
+    "fields": {
+      "draw_enabled": {
+        "type": "switch",
+        "name": "文生图",
+        "default": true,
+        "note": "允许模型调用文生图工具。关掉后模型看不到可用的出图能力，调用时会直接回一句“已关闭”。"
+      },
+      "edit_enabled": {
+        "type": "switch",
+        "name": "改图",
+        "default": true,
+        "note": "允许拿现有图片做修改（图生图）。关掉后对应工具同样会拒绝调用。"
+      },
+      "selfie_enabled": {
+        "type": "switch",
+        "name": "自拍",
+        "default": true,
+        "note": "允许用Kira当前人设参考图生成自拍/人像。缺少人设参考图时会提示，不会回退到上传的人物库图片。"
+      },
+      "batch_enabled": {
+        "type": "switch",
+        "name": "批量生图",
+        "default": true,
+        "note": "允许一次提交多条提示词批量出图。关掉后 generate_image 的多条提示词、brief 和 count>1 会被拒绝；一条提示词照常出图，带不带参考图都不影响。"
+      },
+      "video_enabled": {
+        "type": "switch",
+        "name": "视频生成",
+        "default": false,
+        "note": "默认关；只能选开或关，JSON 示例 false。开启前要配好可用的视频连接和模型，并设置视频链路；明确点名可只试指定目标。填错类型会拒绝保存；没有可用目标时拒绝生成。"
+      },
+      "video_whitelist": {
+        "type": "textarea",
+        "name": "视频白名单",
+        "default": "",
+        "note": "默认留空；一行一个用户 ID，例如 123456 或 qq:123456，不填群 ID 或会话 ID。留空时不另加限制；填写后，须同时通过用户白名单和这份名单。不是文字或超过 20000 个字符时会拒绝保存。"
+      },
+      "draw_default_output": {
+        "type": "string",
+        "name": "文生图默认输出",
+        "default": "1024x1024",
+        "note": "没在链路和服务商里指定画幅时用这个。优先级：链路画幅 > 服务商默认画幅 > 这里。可写 1024x1024、4K 或 3:4 4K。"
+      },
+      "edit_default_output": {
+        "type": "string",
+        "name": "改图默认输出",
+        "default": "1024x1024",
+        "note": "没在链路和服务商里指定画幅时用这个。优先级：链路画幅 > 服务商默认画幅 > 这里。"
+      },
+      "selfie_default_output": {
+        "type": "string",
+        "name": "自拍默认输出",
+        "default": "768x1024",
+        "note": "没在链路和服务商里指定画幅时用这个。优先级：链路画幅 > 服务商默认画幅 > 这里。"
+      },
+      "prefer_resolution": {
+        "type": "switch",
+        "name": "画幅冲突时听分辨率",
+        "default": true,
+        "note": "模型同时给了具体尺寸和比例时只保留一个：打开保留尺寸、丢掉比例；关掉保留比例、丢掉尺寸。丢掉的那一边不会自动补值。"
+      }
+    }
+  },
+  "section_prompts": {
+    "type": "section",
+    "name": "提示词管理",
+    "collapsed": true,
+    "fields": {
+      "result_notification_prompt": {
+        "type": "textarea",
+        "name": "结果通知提示词",
+        "default": "",
+        "note": "任务结束后交给模型的指令，成功、失败、部分失败共用这一条。留空时只给事实：任务号、类型、status（succeeded / failed / partial）、尺寸、失败类别、投递情况。可用 {{task_id}}、{{kind}}、{{status}}、{{size}}、{{model}}、{{error_kind}}、{{count}}、{{delivery}}、{{image_ref}}。填了 = 人设 + 你写的指令；留空 = 人设 + 插件给的最小事实。"
+      },
+      "draw_presets": {
+        "type": "textarea",
+        "name": "文生图预设提示词",
+        "default": "",
+        "note": "一行一个，写成「名字:提示词」。用户在需求里提到这个名字时，这段提示词会拼在最前面；名字不区分大小写。"
+      },
+      "edit_presets": {
+        "type": "textarea",
+        "name": "改图预设提示词",
+        "default": "",
+        "note": "一行一个，写成「名字:提示词」。用户在改图需求里提到这个名字时，这段提示词会拼在最前面；名字不区分大小写。"
+      },
+      "video_presets": {
+        "type": "textarea",
+        "name": "视频预设提示词",
+        "default": "",
+        "note": "一行一个，写成「名字:提示词」。用户在图生视频需求里提到这个名字时，这段提示词会拼在最前面；名字不区分大小写。"
+      },
+      "presets_prompt": {
+        "type": "textarea",
+        "name": "预设说明",
+        "default": "画图预设：用户用这些名字描述风格时，把名字填进工具参数 preset。",
+        "note": "加在系统提示词里的一句话，用来告诉模型预设怎么用；下面会自动列出预设清单。留空则只列清单、不加说明。"
+      }
+    }
+  },
+  "section_queue": {
+    "type": "section",
+    "name": "队列",
+    "collapsed": true,
+    "fields": {
+      "max_running": {
+        "type": "integer",
+        "name": "全局并行生成数",
+        "default": 2,
+        "min": 1,
+        "max": 30,
+        "note": "同一时间最多跑几个任务，多出来的排队等待。调大能更快处理多人请求，也更容易触发服务商限流。默认 2。"
+      },
+      "max_queued": {
+        "type": "integer",
+        "name": "队列容量",
+        "default": 16,
+        "min": 1,
+        "max": 128,
+        "note": "正在跑和排队的任务总数上限，超过后新请求会被直接拒绝并提示队列已满。默认 16。"
+      },
+      "batch_max_count": {
+        "type": "integer",
+        "name": "批量上限",
+        "default": 8,
+        "min": 1,
+        "note": "一条批量指令最多接受几条提示词，超出部分会被截掉。没有上限，只设默认 8；这里只限条数，不限制总耗时。"
+      },
+      "batch_concurrency": {
+        "type": "integer",
+        "name": "批量并行数",
+        "default": 2,
+        "min": 1,
+        "note": "同一条批量任务里最多同时跑几条，跑完一条补下一条。没有上限，只设默认 2；调大更快，但会更快消耗服务商配额。"
+      },
+      "max_user_image_tasks": {
+        "type": "integer",
+        "name": "每用户图片任务上限",
+        "default": 1,
+        "min": 1,
+        "max": 16,
+        "note": "同一个人同时能挂几个图片任务（在跑和排队都算）。设为 1 表示上一张没完成时再发会被拒绝。默认 1。"
+      },
+      "max_user_video_tasks": {
+        "type": "integer",
+        "name": "每用户视频任务上限",
+        "default": 1,
+        "min": 1,
+        "max": 16,
+        "note": "同一个人同时能挂几个视频任务（在跑和排队都算），和图片任务分开计算。默认 1。"
+      },
+      "task_retention_hours": {
+        "type": "integer",
+        "name": "任务记录保留小时",
+        "default": 24,
+        "min": 1,
+        "max": 8760,
+        "note": "已结束的任务记录保留多久，过期就从任务列表清掉；图片文件由画廊的保留天数清理。默认 24 小时。"
+      },
+      "provider_failure_threshold": {
+        "type": "integer",
+        "name": "服务商熔断阈值",
+        "default": 3,
+        "min": 1,
+        "max": 20,
+        "note": "同一家连续失败到这个次数就先跳过它，冷却结束再自动恢复。默认 3 次。"
+      },
+      "provider_cooldown_seconds": {
+        "type": "integer",
+        "name": "熔断冷却秒数",
+        "default": 120,
+        "min": 10,
+        "max": 3600,
+        "note": "被熔断的服务商冷却多久再试。默认 120 秒。"
+      },
+      "debounce_seconds": {
+        "type": "integer",
+        "name": "重复请求合并秒数",
+        "default": 3,
+        "min": 0,
+        "max": 60,
+        "note": "同一个人在这个时间内重复提交同一条提示词，只生成一次，后面的直接复用前一个任务。任务还没结束（排队或正在画）时再提交同一条，也会直接沿用，不建第二个任务；任务结束后想再画一次照常可以。设为 0 关闭合并。默认 3 秒。"
+      }
+    }
+  },
+  "section_gallery": {
+    "type": "section",
+    "name": "画廊",
+    "collapsed": true,
+    "fields": {
+      "max_count": {
+        "type": "integer",
+        "name": "最大图片数",
+        "default": 50,
+        "note": "0 表示不限；收藏不占名额。每存一张新图就检查一次，超出时删掉最早的非收藏图。自拍和视频另外计算。默认 50 张。"
+      },
+      "retention_days": {
+        "type": "integer",
+        "name": "保留天数",
+        "default": 14,
+        "note": "0 表示不限；收藏的图过期也不会被删。两项都填时先删过期的，再删超出数量的。自拍和视频另外计算。默认 14 天。"
+      },
+      "selfie_max_count": {
+        "type": "integer",
+        "name": "自拍最大图片数",
+        "default": 50,
+        "note": "0 表示不限；收藏不占名额。每存一张新自拍就检查一次，超出时删掉最早的非收藏自拍。默认 50 张。"
+      },
+      "selfie_retention_days": {
+        "type": "integer",
+        "name": "自拍保留天数",
+        "default": 14,
+        "note": "0 表示不限；收藏的自拍过期也不会被删。两项都填时先删过期的，再删超出数量的。默认 14 天。"
+      },
+      "video_max_count": {
+        "type": "integer",
+        "name": "最大视频数",
+        "default": 20,
+        "note": "0 表示不限；收藏不占名额。每存一段新视频就检查一次，超出时删掉最早的非收藏视频。默认 20 个。"
+      },
+      "video_retention_days": {
+        "type": "integer",
+        "name": "视频保留天数",
+        "default": 14,
+        "note": "0 表示不限；收藏的视频过期也不会被删。两项都填时先删过期的，再删超出数量的。默认 14 天。"
+      },
+      "thumb_quality": {
+        "type": "integer",
+        "name": "缩略图质量",
+        "default": 82,
+        "min": 1,
+        "max": 100,
+        "note": "缩略图压缩质量，1-100。默认 82。"
+      },
+      "thumb_format": {
+        "type": "select",
+        "name": "缩略图格式",
+        "default": "webp",
+        "options": ["webp", "jpeg"],
+        "note": "webp 更小；jpeg 兼容性更好。默认 webp。"
+      },
+      "preview_quality": {
+        "type": "integer",
+        "name": "预览图质量",
+        "default": 90,
+        "min": 1,
+        "max": 100,
+        "note": "预览图压缩质量，1-100。默认 90。"
+      },
+      "preview_format": {
+        "type": "select",
+        "name": "预览图格式",
+        "default": "jpeg",
+        "options": ["jpeg", "webp"],
+        "note": "jpeg 兼容性更好；webp 更小。默认 jpeg。"
+      }
+    }
+  },
+  "section_studio": {
+    "type": "section",
+    "name": "摄影棚",
+    "collapsed": true,
+    "fields": {
+      "random_enabled": {
+        "type": "switch",
+        "name": "随机自拍素材",
+        "default": false,
+        "note": "打开后，每张自拍、带人改图和自拍视频都会重新抽一次素材，抽到哪几样就带哪几样：可能只带一样，也可能每类都带。下面九个滑杆管每类的中签概率；最近两张用过的会先避开；你原话里点名或提到的类别，这一张不抽。没有时段概念，每一张都重新掷。默认关。"
+      },
+      "random_chance_style": {
+        "type": "integer",
+        "name": "画风",
+        "slider": true,
+        "default": 20,
+        "min": 0,
+        "max": 100,
+        "note": "随机带上一条画风的概率。画风影响整张图，默认低一些。"
+      },
+      "random_chance_hair": {
+        "type": "integer",
+        "name": "发型",
+        "slider": true,
+        "default": 40,
+        "min": 0,
+        "max": 100,
+        "note": "随机带上一条发型的概率，只作用于画面里的主角。"
+      },
+      "random_chance_clothing": {
+        "type": "integer",
+        "name": "衣柜",
+        "slider": true,
+        "default": 60,
+        "min": 0,
+        "max": 100,
+        "note": "随机带上一条衣柜的概率，只作用于画面里的主角。"
+      },
+      "random_chance_scene": {
+        "type": "integer",
+        "name": "场景",
+        "slider": true,
+        "default": 60,
+        "min": 0,
+        "max": 100,
+        "note": "随机带上一条场景的概率，会写进整张图的设定。"
+      },
+      "random_chance_action": {
+        "type": "integer",
+        "name": "动作",
+        "slider": true,
+        "default": 40,
+        "min": 0,
+        "max": 100,
+        "note": "随机带上一条动作的概率，只作用于画面里的主角。"
+      },
+      "random_chance_expression": {
+        "type": "integer",
+        "name": "表情",
+        "slider": true,
+        "default": 0,
+        "min": 0,
+        "max": 100,
+        "note": "随机带上一条表情的概率，只作用于画面里的主角。默认0%，不改变原有抽取；原话明确表情时不随机覆盖。"
+      },
+      "random_chance_camera": {
+        "type": "integer",
+        "name": "机位",
+        "slider": true,
+        "default": 20,
+        "min": 0,
+        "max": 100,
+        "note": "随机带上一条机位的概率，写进整张图的机位那一行。机位只管镜头，和动作互不排斥：俯拍也可以比耶。"
+      },
+      "random_chance_item": {
+        "type": "integer",
+        "name": "物品",
+        "slider": true,
+        "default": 20,
+        "min": 0,
+        "max": 100,
+        "note": "随机带上一条物品的概率，会写进整张图的设定。"
+      },
+      "random_chance_unclassified": {
+        "type": "integer",
+        "name": "待分类",
+        "slider": true,
+        "default": 0,
+        "min": 0,
+        "max": 100,
+        "note": "还没分类的素材默认不参与，分好类才会被抽到。"
+      },
+      "selfie_prompt_prefix": {
+        "type": "textarea",
+        "name": "自拍提示词前缀",
+        "default": "",
+        "note": "只拼在自拍（含自拍转视频的开场画面）前面，用来固定人物长相、画风和质感。留空时用内置默认；写什么就拼什么，不做占位符替换，写错也不会报错，会原样拼进提示词。拍摄设备规则固定跟在你的原话后面，不用写在这里。合影和带人改图不再单独加前缀，人物身份、服装和人数由人物库与参考图绑定。"
+      },
+      "selfie_video_frame_template": {
+        "type": "textarea",
+        "name": "自拍转视频底图模板",
+        "default": "A single opening still frame for a video of the reference person. {{prompt}}. Keep a natural starting pose with room for the requested motion. One person, one frame, no collage or storyboard.",
+        "note": "把自拍参考照转成视频开场画面时用的模板。可用 {{prompt}} 代表调用方描述；留空表示跳过这一步，直接把参考照当关键帧。"
+      }
+    }
+  },
+  "section_advanced": {
+    "type": "section",
+    "name": "高级",
+    "collapsed": true,
+    "fields": {
+      "delivery_timeout_seconds": {
+        "type": "integer",
+        "name": "普通消息发送超时(秒)",
+        "default": 90,
+        "min": 10,
+        "max": 300,
+        "note": "默认 90 秒；填整数，建议填正数，示例 90。这是普通消息等发送结果的最长时间。填错类型会拒绝保存；超时或连接中断记为结果未知，不自动重发。"
+      },
+      "video_send_timeout_seconds": {
+        "type": "integer",
+        "name": "视频发送超时(秒)",
+        "default": 180,
+        "min": 30,
+        "max": 600,
+        "note": "默认 180 秒；填整数，建议填正数，示例 180。这是视频等发送结果的最长时间。填错类型会拒绝保存；超时或连接中断记为结果未知，不自动重发。"
+      },
+      "video_send_mode": {
+        "type": "select",
+        "name": "视频发送方式",
+        "default": "auto",
+        "options": ["auto", "file", "url"],
+        "note": "默认 auto；只能填 auto、file 或 url，示例 auto。auto 先发本地文件，只有明确未投递才试服务商链接；file 只发文件；url 只发链接。填错时按 auto 处理；链接可能过期，发送结果未知就停，不换方式补发。"
+      },
+      "download_timeout_seconds": {
+        "type": "integer",
+        "name": "下载超时(秒)",
+        "default": 120,
+        "min": 5,
+        "max": 600,
+        "note": "从服务商下载图片/视频单次请求的超时。默认 120 秒。"
+      },
+      "image_max_mb": {
+        "type": "integer",
+        "name": "图片大小上限(MB)",
+        "default": 24,
+        "min": 1,
+        "max": 200,
+        "note": "服务商返回的图片超过这个大小就丢弃。默认 24 MB。"
+      },
+      "video_max_mb": {
+        "type": "integer",
+        "name": "视频大小上限(MB)",
+        "default": 256,
+        "min": 1,
+        "max": 2048,
+        "note": "服务商返回的视频超过这个大小就丢弃。默认 256 MB。"
+      },
+      "video_parallel_download": {
+        "type": "switch",
+        "name": "视频分片下载",
+        "default": true,
+        "note": "大视频按字节范围多路并行下载，断了也能续传。服务商不支持分片时会自动改回单路。默认开。"
+      },
+      "delivery_attempts": {
+        "type": "integer",
+        "name": "投递重试次数",
+        "default": 3,
+        "min": 1,
+        "max": 10,
+        "note": "默认 3 次；填整数，建议填正数，示例 3。只有明确未投递时才在次数内重试；整条消息明确失败时可逐张发送。填错类型会拒绝保存；超时、断线或结果未知就停，不逐张补发，也不重新生成。"
+      },
+      "task_lease_seconds": {
+        "type": "integer",
+        "name": "任务租约秒数",
+        "default": 120,
+        "min": 30,
+        "max": 3600,
+        "note": "默认 120 秒；填整数，建议填正数，示例 120。运行中定时续租，用来识别哪个实例持有任务，不是重发开关。填错类型会拒绝保存；重启或租约失效的在途任务会标为已中断，不自动接手重跑，上游可能已生成并计费。"
+      },
+      "task_max_attempts": {
+        "type": "integer",
+        "name": "任务最多重跑次数",
+        "default": 2,
+        "min": 1,
+        "max": 5,
+        "note": "默认 2 次；填整数，建议保留 2，示例 2。这是保留的旧任务接手次数项，不会开启重启重发。填错类型会拒绝保存；已中断、生成结果未知或发送结果未知的任务都不因此重跑。"
+      },
+      "trusted_result_origins": {
+        "type": "textarea",
+        "name": "结果地址白名单",
+        "default": "",
+        "note": "一行一个。服务商把结果图放到内网/CDN 域名时，把那些域名写进来（比如 https://files.internal），本插件才允许从这些地址下载图片。写在这里的地址只用于下载结果，不影响其它安全检查。"
+      },
+      "allow_private_result_origins": {
+        "type": "switch",
+        "name": "允许内网结果地址",
+        "default": false,
+        "note": "开着时，结果地址白名单里的域名可以指向内网/本机地址；关掉时即使在白名单里，解析到内网的地址也一律拒绝。默认关。"
+      }
+    }
+  },
+  "section_compat": {
+    "type": "section",
+    "name": "和框架自带生图的关系",
+    "collapsed": true,
+    "fields": {
+      "replace_builtin_media": {
+        "type": "switch",
+        "name": "隐藏框架自带的生图与生视频",
+        "default": true,
+        "note": "开着时，框架自带的 <img>、<selfie>、<video> 交给本插件处理，出图走本插件的工具。只在接得住的时候才接管：要有生图服务商，自拍需开启并在Kira当前人设中设置参考图，不使用上传的人物库图片；视频要先配视频服务商。别的插件自己注册的标签不受影响。框架设置里的「图片生成」开关不用管，留着就行。关掉这个开关，框架自带的那套就回来，两边并存。"
+      }
+    }
+  },
+  "providers": {
+    "type": "json",
+    "name": "服务商配置",
+    "default": [],
+    "hint": "默认 []；这里是连接列表，通常在 WebUI「服务商」里填写。连接只保存账号、密钥、地址、代理和超时/重试/并发；要出图用哪个模型，写在连接的 models 里，一行一个模型：{\"model\":\"模型 ID\",\"name\":\"别名\"}，行内还可写 \"params\"（只有 TAMS 连接可用）。结构示例 [{\"id\":\"demo_a\",\"template_key\":\"openai_images\",\"base_url\":\"https://example.com/v1\",\"api_keys\":[\"key\"],\"models\":[{\"model\":\"gpt-image-1\",\"name\":\"苹果\"}]}]；格式不对、同一连接里模型 ID 或别名重复、混入凭据会拒绝保存，不会替你补连接。"
+  },
+  "chains": {
+    "type": "json",
+    "name": "功能链路",
+    "default": {},
+    "hint": "默认 {}；这里是各功能的顺序表，通常在 WebUI「服务商」页的「功能链路」标签里编辑。每一项都要写 provider（连接）和 model（该连接里的模型 ID），例 {\"generate_image\":[{\"provider\":\"demo_a\",\"model\":\"gpt-image-1\",\"output\":\"1024x1024\"}]}，demo_a 和模型须先在服务商里创建。没点名时按这张表的顺序试；这张表是空的就按服务商列表顺序把可用模型依次试（默认链路）；点名了就先试点名的，再按表兜底；同一个别名出现在多个连接时，也按这张表的顺序试（想自己定先后就改下面那项）；说「只用X」时只试X，不换别的。格式填错会拒绝保存；出图时按链路换下一家直到拿到可用图片或全部失败，拿到图片后不再换家；发送结果未知就停，不补发。"
+  },
+  "alias_order": {
+    "type": "json",
+    "name": "同名别名顺序",
+    "default": {},
+    "hint": "默认 {}；通常不用手填，在 WebUI「服务商」页的「功能链路」标签最下面的「同名别名」卡里上移、下移就行，排在上面的先试。结构是 {\"别名\":[{\"provider\":\"连接 ID\",\"model\":\"模型 ID\"}]}，示例 {\"安卓\":[{\"provider\":\"demo_a\",\"model\":\"gpt-image-1\"},{\"provider\":\"demo_b\",\"model\":\"gpt-image-2\"}]}；按「保存链路」一起保存。只认确实存在的连接和模型行，认不出的项直接忽略、不会因此拒绝保存；最多 200 组、每组最多 100 行、别名最长 80 字，超出的忽略。点名时给了连接，那一家仍然排第一；说「只用X」时也只试这个别名下的行。别名不区分大小写，「安卓」和「Android」算同一个名字；这张卡只排先后，要改名字去「服务商」页对应的模型行里改。"
+  }
+}
