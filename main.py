@@ -371,7 +371,7 @@ class AIImagePlugin(BasePlugin):
         self._data_dir = self.ctx.get_plugin_data_dir()
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._debounce.configure(
-            float(self._cfg("section_queue", "debounce_seconds", default=3) or 0)
+            self._number(self._cfg("section_queue", "debounce_seconds", default=3), 0, minimum=0)
         )
         self._stats = ProviderStats(self._data_dir)
         self._configure_stats()
@@ -568,6 +568,23 @@ class AIImagePlugin(BasePlugin):
             node = node.get(key)
         return node if node is not None else default
 
+    @staticmethod
+    def _number(value: Any, default: float, *, minimum: float | None = None) -> float:
+        """把配置值读成数字；手工改坏配置文件时回落默认值，不让插件起不来。"""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            logger.warning("[aiimg] 配置值 %r 不是数字，按默认 %s 处理", value, default)
+            number = float(default)
+        if minimum is not None:
+            number = max(minimum, number)
+        return number
+
+    def _int_setting(self, section: str, key: str, default: int, *, minimum: int | None = None) -> int:
+        """读取一个整型配置；类型错误或超下限时按 schema 默认值处理。"""
+        number = int(self._number(self._cfg(section, key, default=default), default, minimum=minimum))
+        return number
+
     def _provider_config(self) -> dict:
         providers = self._cfg("providers", default=[])
         chains = self._cfg("chains", default={})
@@ -654,8 +671,8 @@ class AIImagePlugin(BasePlugin):
         advanced = self._cfg("section_advanced") or {}
         if not isinstance(advanced, dict):
             advanced = {}
-        max_bytes = int(advanced.get("video_max_mb") or 256) * 1024 * 1024
-        timeout = int(advanced.get("download_timeout_seconds") or 120)
+        max_bytes = int(self._number(advanced.get("video_max_mb"), 256, minimum=1)) * 1024 * 1024
+        timeout = int(self._number(advanced.get("download_timeout_seconds"), 120, minimum=5))
         parallel = advanced.get("video_parallel_download")
         return await download_video(
             url,
@@ -852,19 +869,19 @@ class AIImagePlugin(BasePlugin):
         advanced = self._cfg("section_advanced") or {}
         self._queue = TaskQueue(
             self._store,
-            max_running=int(section.get("max_running", 2) or 2),
-            max_queued=int(section.get("max_queued", 16) or 16),
-            max_user_image_tasks=int(section.get("max_user_image_tasks", 1) or 1),
-            max_user_video_tasks=int(section.get("max_user_video_tasks", 1) or 1),
-            retention_hours=int(section.get("task_retention_hours", 24) or 24),
+            max_running=int(self._number(section.get("max_running"), 2, minimum=1)),
+            max_queued=int(self._number(section.get("max_queued"), 16, minimum=1)),
+            max_user_image_tasks=int(self._number(section.get("max_user_image_tasks"), 1, minimum=1)),
+            max_user_video_tasks=int(self._number(section.get("max_user_video_tasks"), 1, minimum=1)),
+            retention_hours=int(self._number(section.get("task_retention_hours"), 24, minimum=1)),
             owner=self._owner,
-            lease_seconds=float(advanced.get("task_lease_seconds", 120) or 120),
+            lease_seconds=self._number(advanced.get("task_lease_seconds"), 120, minimum=30),
         )
         self._queue.on_resume(self._resume_task)
 
     async def _resume_task(self, record: TaskRecord) -> dict:
         """重新运行进程停止时中断的任务。"""
-        limit = int(self._cfg("section_advanced", "task_max_attempts", default=2) or 2)
+        limit = self._int_setting("section_advanced", "task_max_attempts", 2, minimum=1)
         if record.attempts > limit:
             raise RuntimeError("任务在进程中断前没跑完，重试次数已经用尽")
         runner, _ = self._task_runner(record.kind)
@@ -876,8 +893,8 @@ class AIImagePlugin(BasePlugin):
     def _configure_stats(self) -> None:
         section = self._cfg("section_queue") or {}
         self._stats.configure(
-            threshold=int(section.get("provider_failure_threshold", 3) or 3),
-            cooldown=float(section.get("provider_cooldown_seconds", 120) or 120),
+            threshold=int(self._number(section.get("provider_failure_threshold"), 3, minimum=1)),
+            cooldown=self._number(section.get("provider_cooldown_seconds"), 120, minimum=10),
         )
 
     def _provider_limiter(self, provider_id: str) -> asyncio.Semaphore | None:
@@ -934,11 +951,11 @@ class AIImagePlugin(BasePlugin):
         if self._queue is not None:
             section = self._cfg("section_queue") or {}
             self._queue.apply_limits(
-                max_running=int(section.get("max_running", 2) or 2),
-                max_queued=int(section.get("max_queued", 16) or 16),
-                max_user_image_tasks=int(section.get("max_user_image_tasks", 1) or 1),
-                max_user_video_tasks=int(section.get("max_user_video_tasks", 1) or 1),
-                retention_hours=int(section.get("task_retention_hours", 24) or 24),
+                max_running=int(self._number(section.get("max_running"), 2, minimum=1)),
+                max_queued=int(self._number(section.get("max_queued"), 16, minimum=1)),
+                max_user_image_tasks=int(self._number(section.get("max_user_image_tasks"), 1, minimum=1)),
+                max_user_video_tasks=int(self._number(section.get("max_user_video_tasks"), 1, minimum=1)),
+                retention_hours=int(self._number(section.get("task_retention_hours"), 24, minimum=1)),
             )
         if self._gallery is not None:
             changed = self._gallery.update_config({
@@ -2808,7 +2825,7 @@ class AIImagePlugin(BasePlugin):
                 prompts = planned
             elif str(prompt or "").strip():
                 prompts = [str(prompt).strip()]
-        limit = max(1, int(self._cfg("section_queue", "batch_max_count", default=8) or 8))
+        limit = self._int_setting("section_queue", "batch_max_count", 8, minimum=1)
         prompts = prompts[:limit]
         if not prompts:
             return self._denied("generate_image", "没有提示词")
@@ -2903,7 +2920,7 @@ class AIImagePlugin(BasePlugin):
         return await generation_planning_mod.plan_batch(
             brief, count,
             llm=llm,
-            batch_max_count=int(self._cfg("section_queue", "batch_max_count", default=8) or 8),
+            batch_max_count=self._int_setting("section_queue", "batch_max_count", 8, minimum=1),
             logger=logger,
         )
 
@@ -4605,7 +4622,7 @@ class AIImagePlugin(BasePlugin):
         )
         if execution is not None and not seeded:
             raise asyncio.CancelledError("任务执行权已失效，停止初始化批次")
-        concurrency = int(self._cfg("section_queue", "batch_concurrency", default=2) or 2)
+        concurrency = self._int_setting("section_queue", "batch_concurrency", 2, minimum=1)
         semaphore = asyncio.Semaphore(max(1, concurrency))
         media: list[str] = []
         provider = ""
@@ -5740,7 +5757,7 @@ class AIImagePlugin(BasePlugin):
         advanced = self._cfg("section_advanced") or {}
         if not isinstance(advanced, dict):
             advanced = {}
-        attempts = int(advanced.get("delivery_attempts") or 3)
+        attempts = int(self._number(advanced.get("delivery_attempts"), 3, minimum=1))
         if timeout_seconds is None:
             is_video = any(type(element).__name__ == "Video" for element in chain)
             timeout_seconds = self._send_timeout(is_video)
@@ -6378,6 +6395,11 @@ class AIImagePlugin(BasePlugin):
         provider_id = str(data.get("id") or "").strip()
         if not provider_id:
             return {"ok": False, "error": "缺少服务商 ID"}
+        # 完整密钥是敏感操作：记下这次读取（只记连接 ID 和数量，不记密钥本身），
+        # 便于事后核对是否有人或脚本在批量取钥。
+        logger.warning(
+            "[aiimg] 设置页读取服务商 %s 的完整密钥（审计）", provider_id
+        )
         for provider in (self.plugin_cfg or {}).get("providers") or []:
             if not isinstance(provider, dict):
                 continue
