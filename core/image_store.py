@@ -826,8 +826,9 @@ class ImageStore:
             )
             if thumb is not data and thumb:
                 self._atomic_write(self.thumb_path(image_id), thumb)
-        except Exception:
-            pass
+        except Exception as exc:
+            # 缩略图失败不回滚原图，但不能一声不吭：图库里会一直缺图且查不到原因。
+            logger.warning("[aiimg] 图库 %s 缩略图生成失败：%s", image_id, exc)
         try:
             preview = preview_jpeg(
                 data,
@@ -837,8 +838,8 @@ class ImageStore:
             )
             if preview is not data and preview:
                 self._atomic_write(self.preview_path(image_id), preview)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("[aiimg] 图库 %s 预览图生成失败：%s", image_id, exc)
 
     @staticmethod
     def _atomic_write(path: Path, data: bytes) -> None:
