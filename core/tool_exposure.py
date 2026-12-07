@@ -8,23 +8,24 @@ from copy import deepcopy
 
 # 这几种字段每轮都给一句说明；其余字段常驻但只给类型和枚举，省上下文也给模型留了入口。
 _IMAGE_FIELDS = {
-    "generate_image": ("prompt", "model", "aspect_ratio", "count", "prompts", "image"),
-    "edit_image": ("prompt", "model", "image", "aspect_ratio", "selfie"),
+    "generate_image": ("prompt", "model", "aspect_ratio", "count", "n", "prompts", "image"),
+    "edit_image": ("prompt", "model", "image", "aspect_ratio", "n", "selfie"),
 }
 # 枚举值不直观、填错就会坏的字段保留可选值；其余枚举交给服务端校验。
 _ENUM_FIELDS = ("quality", "background", "output_format")
 _IMAGE_DESCRIPTIONS = {
-    "generate_image": "按用户原话画新图，不补画面；只用本工具，别用别的同名生图工具。多个不同画面填 prompts，同一画面几个版本填 count。要本人出镜改用 edit_image 填 selfie，不要写人物长相。",
+    "generate_image": "按用户原话画新图，不补画面；只用本工具，别用别的同名生图工具。不同画面填 prompts，同一画面多张填 n。要本人出镜改用 edit_image 填 selfie，不要写人物长相。",
     "edit_image": "改原图、自拍、点名人物出镜都用这个，只用本工具。不写人物长相——参考图里已有；只写要改的动作和场景。普通自拍可不填 prompt。",
 }
 _SHORT_FIELDS = {
-    "prompt": "照用户原话写画什么或改什么。",
-    "model": "点名才填，照抄别名或 ID，不查表。",
+    "prompt": "照原话写画什么或改什么。",
+    "model": "点名才填，照抄别名或 ID。",
     "aspect_ratio": "画幅比例，如 3:4。",
-    "count": "同一画面几个版本。",
+    "count": "多张不同画面用它；同画面多张用 n。",
+    "n": "同一画面几张，1-10。",
     "prompts": "多个不同画面，一项一个。",
-    "image": "reply/latest/图片编号；留空用引用图。",
-    "selfie": "拍自己填 true，插件自动用人设图。",
+    "image": "reply/latest/编号；留空用引用图。",
+    "selfie": "自拍填 true，插件加人设图。",
 }
 # 名单注入用另一组触发词：它只决定要不要告诉模型库里有什么，不参与字段可见性。
 _PEOPLE_CUES = re.compile(
