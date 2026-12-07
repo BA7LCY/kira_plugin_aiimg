@@ -94,8 +94,8 @@ async def test_ordinary_chat_keeps_every_field_without_shared_mutations(plugin_m
     original = _request(registered)
     before = _json_size(original.tool_set.to_list())
     basics = {
-        "generate_image": ("prompt", "model", "aspect_ratio", "count", "n", "prompts", "image"),
-        "edit_image": ("prompt", "model", "image", "aspect_ratio", "n", "selfie"),
+        "generate_image": ("prompt", "model", "aspect_ratio", "count", "prompts", "image"),
+        "edit_image": ("prompt", "model", "image", "aspect_ratio", "count", "prompts", "selfie"),
     }
     for text in ("在吗", "画一张", "来一张", "改成蓝底", "正常自拍一张，随便穿",
                  "摄影棚随机选素材拍张自拍看看", "把上一张改成蓝底看看"):
@@ -116,8 +116,8 @@ async def test_ordinary_chat_keeps_every_field_without_shared_mutations(plugin_m
             source = next(item for item in registered if item.name == tool.name)
             assert tool is not source and tool._func is source._func
     assert _json_size(original.tool_set.to_list()) == before
-    assert len(_properties(original, "generate_image")) == 23
-    assert len(_properties(original, "edit_image")) == 22
+    assert len(_properties(original, "generate_image")) == 22
+    assert len(_properties(original, "edit_image")) == 24
 
 
 async def test_named_model_and_preset_are_compact_without_changing_backend(plugin_module, tmp_path):
@@ -157,9 +157,9 @@ async def test_cast_intent_only_adds_one_sentence_to_the_tool_description(plugin
     assert edit["reference_roles"]["items"]["enum"] == [
         "subject", "object", "clothing", "style", "pose", "background"]
     assert "description" not in edit["reference_roles"]
-    assert "1-10" in edit["n"]["description"]
-    assert "同画面多张用 n" in _properties(req, "generate_image")["count"]["description"]
-    assert "不同画面填 prompts" in _schemas(req)["generate_image"]["description"]
+    assert "1 到上限" in edit["count"]["description"]
+    assert "多条画面" in edit["prompts"]["description"]
+    assert "要几张" in _properties(req, "generate_image")["count"]["description"]
 
 
 async def test_people_name_cues_do_not_depend_on_field_cues(plugin_module):
@@ -198,8 +198,8 @@ async def test_query_tools_appear_only_when_asked_and_fields_stay_typed(plugin_m
     await plugin._prepare_chat_tools(
         _message_event(plugin_module, text="画一张，全部高级参数"), advanced)
     basic = {
-        "generate_image": ("prompt", "model", "aspect_ratio", "count", "n", "prompts", "image"),
-        "edit_image": ("prompt", "model", "image", "aspect_ratio", "n", "selfie"),
+        "generate_image": ("prompt", "model", "aspect_ratio", "count", "prompts", "image"),
+        "edit_image": ("prompt", "model", "image", "aspect_ratio", "count", "prompts", "selfie"),
     }
     for tool in ("generate_image", "edit_image"):
         exposed = _properties(advanced, tool)
@@ -297,9 +297,41 @@ async def test_task_notification_keeps_facts_without_any_aiimg_tools(plugin_modu
     await plugin._inject_task_notification(event, req)
     await plugin._inject_studio_index(event, req)
     await plugin._prepare_chat_tools(event, req)
-    assert req.tool_set.tools == [other] and not _prompts(req)
+    # 通知轮只需要一句话点评：本插件的工具、框架的文件工具和别的插件工具都不该留着。
+    assert req.tool_set.tools == [] and not _prompts(req)
     assert req.user_prompt[0].name == "aiimg_task_notification"
     assert "t7" in req.user_prompt[0].content and "succeeded" in req.user_prompt[0].content
+    hint = req.user_prompt[1]
+    assert hint.name == "aiimg_delivery_hint"
+    assert "已经由插件直接发到这个会话里" in hint.content
+    assert "<file>" in hint.content
+
+
+async def test_task_notification_never_asks_the_model_to_send_files(plugin_module, tmp_path):
+    """失败与部分失败也要说清楚「别再发一遍」，否则模型会拿旧图凑数。"""
+    plugin = _plugin(plugin_module, tmp_path)
+
+    def notification(facts):
+        event = _message_event(plugin_module, text="画一张")
+        event.messages[-1].extra = {"_aiimg_task": facts["task_id"], "_aiimg_facts": facts}
+        req = _request(_registered_tools(plugin, plugin_module))
+        return event, req
+
+    event, req = notification({"task_id": "t8", "status": "failed", "delivery": "failed"})
+    await plugin._inject_task_notification(event, req)
+    failed_hint = req.user_prompt[1].content
+    assert "没有发出去" in failed_hint and "<file>" in failed_hint
+    assert "不要调用任何工具" in failed_hint
+
+    event, req = notification(
+        {"task_id": "t9", "status": "partial", "delivery": "partial", "failed_count": "2"})
+    await plugin._inject_task_notification(event, req)
+    partial_hint = req.user_prompt[1].content
+    assert "不要自己找文件补发" in partial_hint and "2 张没有成功" in partial_hint
+
+    event, req = notification({"task_id": "t10", "status": "cancelled"})
+    await plugin._inject_task_notification(event, req)
+    assert "只说明结果和下一步" in req.user_prompt[1].content
 
 
 async def test_material_names_are_still_matched_from_the_user_wording(plugin_module, tmp_path):
@@ -357,9 +389,9 @@ async def test_multiple_pictures_expose_prompts_on_an_ordinary_request(plugin_mo
     await plugin._prepare_chat_tools(
         _message_event(plugin_module, text="画三张：第一张柴犬，第二张哈士奇，第三张金毛"), req)
     prompts = _properties(req, "generate_image")["prompts"]
-    assert "多个不同画面" in prompts["description"]
-    assert "同画面多张用 n" in _properties(req, "generate_image")["count"]["description"]
-    assert "不同画面填 prompts" in _schemas(req)["generate_image"]["description"]
+    assert "多条画面" in prompts["description"]
+    assert "要几张" in _properties(req, "generate_image")["count"]["description"]
+    assert "n" not in _properties(req, "generate_image")
 
 
 async def test_installing_the_plugin_takes_over_every_same_named_tool(plugin_module, tmp_path):
@@ -403,4 +435,4 @@ async def test_installing_the_plugin_takes_over_every_same_named_tool(plugin_mod
     req = _request([*_registered_tools(plugin, plugin_module), *others, keep])
     await plugin._inject_task_notification(event, req)
     await plugin._prepare_chat_tools(event, req)
-    assert set(_schemas(req)) == {"read_file"}
+    assert set(_schemas(req)) == set()

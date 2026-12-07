@@ -188,7 +188,8 @@ async def test_edit_image_retry_reuses_the_stored_output_params(plugin_module, t
     assert json.loads(ack)["status"] == "accepted", ack
     task = captured[0]
     assert task.extra["retry_of"] == seeded.task_id
-    assert task.extra["image_params"] == {"quality": "high", "n": 2}
+    # 1.1 起 n 不再向上游传：旧任务里存的 n 会被丢掉，其余参数照旧沿用。
+    assert task.extra["image_params"] == {"quality": "high"}
     assert task.prompt.endswith("这次要改的地方：人物再靠左一点")
 
 
@@ -287,11 +288,11 @@ async def test_retry_merges_each_image_parameter_and_accepts_explicit_one_and_ze
         if entry == "edit":
             ack = await plugin.edit_image(
                 _message_event(plugin_module, base), prompt="", retry_last=True,
-                quality="medium", n=1, output_compression=0,
+                quality="medium", output_compression=0,
             )
         else:
             ack = await plugin.generate_image(
-                _tool_event(), retry_last=True, quality="medium", n=1, output_compression=0,
+                _tool_event(), retry_last=True, quality="medium", output_compression=0,
             )
     finally:
         await plugin.terminate()
@@ -304,9 +305,9 @@ async def test_retry_merges_each_image_parameter_and_accepts_explicit_one_and_ze
 
 
 @pytest.mark.parametrize("overrides,expected", [
-    ({}, {"n": 2, "quality": "high", "output_format": "gif", "frame_count": 24, "frame_duration_ms": 125}),
-    ({"frame_duration_ms": 400}, {"n": 2, "quality": "high", "output_format": "gif", "frame_count": 24, "frame_duration_ms": 400}),
-    ({"output_format": "webp"}, {"n": 2, "quality": "high", "output_format": "webp"}),
+    ({}, {"quality": "high", "output_format": "gif", "frame_count": 24, "frame_duration_ms": 125}),
+    ({"frame_duration_ms": 400}, {"quality": "high", "output_format": "gif", "frame_count": 24, "frame_duration_ms": 400}),
+    ({"output_format": "webp"}, {"quality": "high", "output_format": "webp"}),
 ])
 async def test_gif_retry_keeps_omitted_frame_options_and_normalizes_a_format_change(
     plugin_module, tmp_path, overrides, expected,

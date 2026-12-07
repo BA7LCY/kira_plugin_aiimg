@@ -1921,7 +1921,6 @@ async def test_generate_selfie_labels_message_references_without_filtering_peopl
             _message_event(plugin_module, clothing),
             prompt="坐在窗边",
             reference_roles=["clothing"],
-            n=2,
             quality="high",
             output_format="webp",
         )
@@ -1933,7 +1932,6 @@ async def test_generate_selfie_labels_message_references_without_filtering_peopl
     assert captured[0].extra["reference_images"] == [str(persona.resolve()), str(clothing.resolve())]
     assert captured[0].extra["reference_roles"] == ["persona", "clothing"]
     assert captured[0].extra["image_params"] == {
-        "n": 2,
         "quality": "high",
         "output_format": "webp",
     }
@@ -2094,8 +2092,8 @@ async def test_generate_image_selfie_flag_runs_the_selfie_path(plugin_module, tm
     assert captured[0].extra["reference_images"] == [str(persona.resolve())]
 
 
-async def test_generate_image_selfie_with_batch_arguments_is_denied(plugin_module, tmp_path):
-    """自拍一次只做一张：带批量参数时直接说清怎么办，不悄悄只画一张。"""
+async def test_generate_image_selfie_with_batch_arguments_makes_one_batch(plugin_module, tmp_path):
+    """自拍也能多张：带多条画面时只建一个批量任务，插件内部逐张出图。"""
     data_dir = tmp_path / "data"
     persona = _ref_file(data_dir / "persona.png")
     plugin = _plan_plugin(plugin_module, data_dir, False, persona)
@@ -2103,7 +2101,7 @@ async def test_generate_image_selfie_with_batch_arguments_is_denied(plugin_modul
     captured = []
 
     async def fake_submit(record, runner, **kwargs):
-        captured.append(record)
+        captured.append((record, kwargs))
         return record.task_id
 
     plugin._submit = fake_submit
@@ -2115,10 +2113,83 @@ async def test_generate_image_selfie_with_batch_arguments_is_denied(plugin_modul
         await plugin.terminate()
 
     payload = json.loads(ack)
-    assert payload["status"] == "denied", ack
-    assert "一次只做一张" in payload["reason"]
-    assert payload["task_created"] is False
-    assert captured == []
+    assert payload["status"] == "accepted", ack
+    assert payload["kind"] == "generate_selfie_batch"
+    assert len(captured) == 1
+    record, kwargs = captured[0]
+    assert kwargs.get("is_batch") is True
+    texts = [item["prompt"] if isinstance(item, dict) else item for item in record.extra["prompts"]]
+    assert texts == ["窗边", "厨房"]
+
+
+async def test_selfie_count_without_a_picture_plans_from_the_default_prompt(plugin_module, tmp_path, monkeypatch):
+    """「来 10 张自拍」常常不带画面描述：用内置默认画面当种子，一次调用拆成十条。"""
+    data_dir = tmp_path / "data"
+    persona = _ref_file(data_dir / "persona.png")
+    plugin = _plan_plugin(plugin_module, data_dir, False, persona)
+    await plugin.initialize()
+    asked: list[tuple[str, int]] = []
+    captured = []
+
+    async def fake_plan(brief: str, count: int):
+        asked.append((brief, count))
+        return [{"prompt": f"自拍第 {index + 1} 张"} for index in range(count or 4)], ""
+
+    async def fake_submit(record, runner, **kwargs):
+        captured.append(record)
+        return record.task_id
+
+    monkeypatch.setattr(plugin, "_plan_batch", fake_plan)
+    plugin._submit = fake_submit
+    try:
+        ack = await plugin.edit_image(_message_event(plugin_module), selfie=True, count=3)
+    finally:
+        await plugin.terminate()
+
+    payload = json.loads(ack)
+    assert payload["status"] == "accepted", ack
+    assert payload["kind"] == "generate_selfie_batch"
+    assert asked and asked[0][1] == 3
+    assert len(captured[0].extra["prompts"]) == 3
+
+
+async def test_edit_batch_runs_each_item_through_the_edit_executor(plugin_module, tmp_path, monkeypatch):
+    """改图批量：每条子项都回到改图执行器，摄影棚块不算调用者原话。"""
+    data_dir = tmp_path / "data"
+    base = _ref_file(data_dir / "input.png")
+    plugin = _plan_plugin(plugin_module, data_dir, False)
+    await plugin.initialize()
+    seen = []
+
+    async def fake_edit(sub, *, execution=None):
+        seen.append((sub.task_id, sub.prompt, dict(sub.extra)))
+        path = str(base.resolve())
+        return {"media": [path], "count": 1, "provider": "p1", "model": "m", "size": "1024x1024", "refs": [path]}
+
+    monkeypatch.setattr(plugin, "_run_edit_image", fake_edit)
+    try:
+        record = plugin._store.create(
+            kind="edit_image_batch",
+            sid="q:1",
+            user_id="u1",
+            prompt="棚子\n第一张",
+            provider="p1",
+            chain=["p1"],
+            size="",
+            extra={
+                "prompts": ["棚子\n第一张", "棚子\n第二张"],
+                "studio_prompt": "棚子",
+                "caller_prompt": "第一张",
+                "input_image": str(base.resolve()),
+            },
+        )
+        await plugin._run_batch(record)
+    finally:
+        await plugin.terminate()
+
+    assert [task_id for task_id, *_rest in seen] == [f"{record.task_id}-0", f"{record.task_id}-1"]
+    assert [text for _task_id, text, _extra in seen] == ["棚子\n第一张", "棚子\n第二张"]
+    assert [fields["caller_prompt"] for _task_id, _text, fields in seen] == ["第一张", "第二张"]
 
 
 async def test_edit_image_selfie_without_prompt_uses_the_plugin_default(plugin_module, tmp_path):
@@ -2335,7 +2406,6 @@ async def test_generate_image_batch_limits_normalized_prompts_before_queue(plugi
         ack = await plugin.generate_image(
             _tool_event(),
             prompts=["   ", " 第一张 ", {"prompt": "第二张", "output": "3:4"}, "第三张", None],
-            n=2,
         )
     finally:
         await plugin.terminate()
@@ -2346,7 +2416,7 @@ async def test_generate_image_batch_limits_normalized_prompts_before_queue(plugi
     assert record.kind == "generate_image_batch"
     assert record.prompt == "第一张"
     assert record.extra["prompts"] == ["第一张", {"prompt": "第二张", "output": "3:4"}][:limit]
-    assert record.extra["image_params"]["n"] == 2
+    assert "n" not in record.extra.get("image_params", {})
 
 
 async def test_edit_image_labels_temporary_references_after_the_original(plugin_module, tmp_path):
@@ -2370,7 +2440,6 @@ async def test_edit_image_labels_temporary_references_after_the_original(plugin_
             _message_event(plugin_module, base, style),
             prompt="换成红色",
             reference_roles=["style"],
-            n=2,
             quality="low",
             background="transparent",
             output_format="webp",
@@ -2383,7 +2452,6 @@ async def test_edit_image_labels_temporary_references_after_the_original(plugin_
     assert captured[0].extra["reference_images"] == [str(style.resolve())]
     assert captured[0].extra["reference_roles"] == ["style"]
     assert captured[0].extra["image_params"] == {
-        "n": 2,
         "quality": "low",
         "background": "transparent",
         "output_format": "webp",
