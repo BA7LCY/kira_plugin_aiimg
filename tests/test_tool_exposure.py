@@ -94,8 +94,8 @@ async def test_ordinary_chat_keeps_every_field_without_shared_mutations(plugin_m
     original = _request(registered)
     before = _json_size(original.tool_set.to_list())
     basics = {
-        "generate_image": ("prompt", "model", "aspect_ratio", "count", "prompts", "image"),
-        "edit_image": ("prompt", "model", "image", "aspect_ratio", "selfie"),
+        "generate_image": ("prompt", "model", "aspect_ratio", "count", "n", "prompts", "image"),
+        "edit_image": ("prompt", "model", "image", "aspect_ratio", "n", "selfie"),
     }
     for text in ("在吗", "画一张", "来一张", "改成蓝底", "正常自拍一张，随便穿",
                  "摄影棚随机选素材拍张自拍看看", "把上一张改成蓝底看看"):
@@ -157,9 +157,9 @@ async def test_cast_intent_only_adds_one_sentence_to_the_tool_description(plugin
     assert edit["reference_roles"]["items"]["enum"] == [
         "subject", "object", "clothing", "style", "pose", "background"]
     assert "description" not in edit["reference_roles"]
-    assert "description" not in edit["n"]
-    assert "同一画面几个版本" in _properties(req, "generate_image")["count"]["description"]
-    assert "多个不同画面填 prompts" in _schemas(req)["generate_image"]["description"]
+    assert "1-10" in edit["n"]["description"]
+    assert "同画面多张用 n" in _properties(req, "generate_image")["count"]["description"]
+    assert "不同画面填 prompts" in _schemas(req)["generate_image"]["description"]
 
 
 async def test_people_name_cues_do_not_depend_on_field_cues(plugin_module):
@@ -198,8 +198,8 @@ async def test_query_tools_appear_only_when_asked_and_fields_stay_typed(plugin_m
     await plugin._prepare_chat_tools(
         _message_event(plugin_module, text="画一张，全部高级参数"), advanced)
     basic = {
-        "generate_image": ("prompt", "model", "aspect_ratio", "count", "prompts", "image"),
-        "edit_image": ("prompt", "model", "image", "aspect_ratio", "selfie"),
+        "generate_image": ("prompt", "model", "aspect_ratio", "count", "n", "prompts", "image"),
+        "edit_image": ("prompt", "model", "image", "aspect_ratio", "n", "selfie"),
     }
     for tool in ("generate_image", "edit_image"):
         exposed = _properties(advanced, tool)
@@ -258,9 +258,11 @@ async def test_projection_does_not_restore_filtered_tools_or_touch_other_plugins
     assert not _prompts(req)
 
     other = _Tool("generate_image", "别的插件", {"properties": {"keep": {}}}, object())
-    req = _request([other])
+    unrelated = _Tool("read_file", "别的插件", {"properties": {}}, object())
+    req = _request([other, unrelated])
     await plugin._prepare_chat_tools(_message_event(plugin_module, text="来一张"), req)
-    assert req.tool_set.tools == [other] and req.tool_set.tools[0] is other
+    # 同名工具由本插件接管；别的插件的其他工具原样保留。
+    assert req.tool_set.tools == [unrelated] and req.tool_set.tools[0] is unrelated
 
 
 async def test_video_still_needs_each_gate_and_an_explicit_request(plugin_module, tmp_path):
@@ -356,47 +358,49 @@ async def test_multiple_pictures_expose_prompts_on_an_ordinary_request(plugin_mo
         _message_event(plugin_module, text="画三张：第一张柴犬，第二张哈士奇，第三张金毛"), req)
     prompts = _properties(req, "generate_image")["prompts"]
     assert "多个不同画面" in prompts["description"]
-    assert "同一画面几个版本" in _properties(req, "generate_image")["count"]["description"]
-    assert "多个不同画面填 prompts" in _schemas(req)["generate_image"]["description"]
+    assert "同画面多张用 n" in _properties(req, "generate_image")["count"]["description"]
+    assert "不同画面填 prompts" in _schemas(req)["generate_image"]["description"]
 
 
-async def test_framework_selfie_tool_is_hidden_when_the_plugin_can_take_selfies(plugin_module, tmp_path):
-    """框架自带的 generate_selfie 不认 selfie/n，还走框架自己的默认生图模型。
+async def test_installing_the_plugin_takes_over_every_same_named_tool(plugin_module, tmp_path):
+    """装上本插件就由它独占生图、改图、自拍与视频。
 
-    插件自拍可用时不能把它留在本轮工具列表里，否则模型按名字选到它就直接失败；
-    插件自拍不可用时也不要越权摘掉别人的工具。
+    框架自带的 generate_selfie 不认这里的参数，还走框架自己的默认生图模型，
+    留在工具列表里模型按名字选到就直接失败；所以同名工具一律摘掉，
+    完成通知轮也摘，不随自拍开关或链路有没有目标而变。
     """
 
-    def framework_selfie():
-        return _Tool(
-            "generate_selfie", "框架自带自拍",
-            {"properties": {"prompt": {"type": "string"}}}, object(),
-        )
-
-    def framework_image():
-        return _Tool("generate_image", "框架自带生图", {"properties": {"prompt": {"type": "string"}}}, object())
+    def foreign(name):
+        return _Tool(name, "别人的 " + name, {"properties": {"prompt": {"type": "string"}}}, object())
 
     plugin = _plugin(plugin_module, tmp_path)
     plugin._has_model_targets = lambda feature: True
     keep = _Tool("read_file", "别的插件", {"properties": {}}, object())
-    req = _request([*_registered_tools(plugin, plugin_module), framework_selfie(), framework_image(), keep])
+    others = [foreign(name) for name in ("generate_selfie", "generate_image", "edit_image", "generate_video")]
+    req = _request([*_registered_tools(plugin, plugin_module), *others, keep])
     await plugin._prepare_chat_tools(_message_event(plugin_module, text="来张自拍看看"), req)
     names = set(_schemas(req))
     assert "generate_selfie" not in names
     assert "read_file" in names
     assert {"generate_image", "edit_image"} <= names
-    # 同名外来工具也要摘掉，留下的是我们投影过的那一份。
+    # 留下的是我们投影过的那一份。
     assert _properties(req, "generate_image")["prompt"]["description"]
 
-    off = _plugin(plugin_module, tmp_path)
-    off._has_model_targets = lambda feature: False
-    req = _request([*_registered_tools(off, plugin_module), framework_selfie()])
-    await off._prepare_chat_tools(_message_event(plugin_module, text="来张自拍看看"), req)
-    assert "generate_selfie" in set(_schemas(req))
+    # 没配链路、自拍关掉也照样接管：这时模型不该再看见别人的同名工具。
+    for setup in (
+        lambda p: setattr(p, "_has_model_targets", lambda feature: False),
+        lambda p: setattr(p, "_feature_on", lambda key, default=True: False if key == "selfie_enabled" else True),
+    ):
+        other = _plugin(plugin_module, tmp_path)
+        setup(other)
+        req = _request([*_registered_tools(other, plugin_module), foreign("generate_selfie")])
+        await other._prepare_chat_tools(_message_event(plugin_module, text="来张自拍看看"), req)
+        assert "generate_selfie" not in set(_schemas(req))
 
-    disabled = _plugin(plugin_module, tmp_path)
-    disabled._feature_on = lambda key, default=True: False if key == "selfie_enabled" else True
-    disabled._has_model_targets = lambda feature: True
-    req = _request([*_registered_tools(disabled, plugin_module), framework_selfie()])
-    await disabled._prepare_chat_tools(_message_event(plugin_module, text="来张自拍看看"), req)
-    assert "generate_selfie" in set(_schemas(req))
+    # 完成通知轮收回了本插件自己的工具，别人的同名工具同样不能再露出来。
+    event = _message_event(plugin_module, text="来张自拍看看")
+    event.messages[-1].extra = {"_aiimg_task": "t9", "_aiimg_facts": {"task_id": "t9", "status": "succeeded"}}
+    req = _request([*_registered_tools(plugin, plugin_module), *others, keep])
+    await plugin._inject_task_notification(event, req)
+    await plugin._prepare_chat_tools(event, req)
+    assert set(_schemas(req)) == {"read_file"}

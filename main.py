@@ -134,6 +134,10 @@ _TERMINAL_STATUSES = ("succeeded", "partial", "failed", "cancelled", INTERRUPTED
 # 查询范围仍限于调用者自己的会话。
 READ_ONLY_TOOLS = ("find_image", "list_image_models", "studio_list")
 
+# 装上本插件就由它独占生图、改图、自拍与视频：框架和其他插件注册的同名工具一律摘掉。
+# 这些同名工具走别人的模型、不认这里的参数，模型按名字选到就会失败。
+FOREIGN_TOOL_NAMES = ("generate_image", "edit_image", "generate_video", "generate_selfie")
+
 IMAGE_KINDS = ("generate_image", "edit_image", "generate_selfie", "generate_image_batch")
 
 # 承载真实人物的图片槽位：身份锁固定其面孔，
@@ -5987,7 +5991,13 @@ class AIImagePlugin(BasePlugin):
     @on.llm_request(priority=Priority.LOW)
     async def _prepare_chat_tools(self, event, req: LLMRequest, *_):
         """只裁剪本轮工具副本；注册、权限和任务参数仍按原规则处理。"""
-        if not self._ready or _notification_extra(event):
+        if not self._ready:
+            return
+        # 完成通知轮也一样摘掉：那一轮虽然收回了本插件自己的工具，框架的同名工具还在，
+        # 模型会照名字调用别人的实现（框架自带 generate_selfie 缺底图会直接报错）。
+        kira_runtime.drop_foreign_tools(req.tool_set, self, FOREIGN_TOOL_NAMES)
+        if _notification_extra(event):
+            kira_runtime.sync_request_tools(req)
             return
         text = kira_runtime.current_user_text(event)
         casting_intent = await self._explicit_cast_request(text)
@@ -6020,17 +6030,6 @@ class AIImagePlugin(BasePlugin):
             return tool_exposure.image_schema(name, parameters, casting_intent=casting_intent)
 
         visible = kira_runtime.project_owned_tools(req.tool_set, self, hidden, project)
-        # 框架和其他插件也注册了同名生图/改图/视频工具：它们走别人的模型，也不认
-        # model、selfie、n 这些参数，模型按名字选到就会失败。本轮我们自己下发了哪个
-        # 名字，就把别人注册的同名工具摘掉；自拍可用时连框架的 generate_selfie 一起摘。
-        foreign = set(visible)
-        if "edit_image" in visible and self._feature_on("selfie_enabled") \
-                and self._has_model_targets("generate_selfie"):
-            foreign.add("generate_selfie")
-        if foreign:
-            dropped = kira_runtime.drop_foreign_tools(req.tool_set, self, foreign)
-            if dropped:
-                logger.info("[aiimg] 本轮摘掉外来同名工具：%s", "、".join(sorted(dropped)))
         # 投影只改工具副本，发给上游的 request.tools 仍是旧快照，这里同步一次。
         kira_runtime.sync_request_tools(req)
         lines = [f"{label}：{'、'.join(presets[name])}" for name, (_kind, label) in preset_groups.items()
