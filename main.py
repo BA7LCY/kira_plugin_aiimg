@@ -140,6 +140,15 @@ FOREIGN_TOOL_NAMES = ("generate_image", "edit_image", "generate_video", "generat
 
 IMAGE_KINDS = ("generate_image", "edit_image", "generate_selfie", "generate_image_batch")
 
+# 一次调用、插件内部逐张出图的批量任务：换图/自拍与文生图共用同一套子项执行器。
+BATCH_KINDS = ("generate_image_batch", "edit_image_batch", "generate_selfie_batch")
+# 批量种类没有独立的链路与模型特性，一律回到底层功能上判定。
+BATCH_BASE_FEATURE = {
+    "generate_image_batch": "generate_image",
+    "edit_image_batch": "edit_image",
+    "generate_selfie_batch": "generate_selfie",
+}
+
 # 承载真实人物的图片槽位：身份锁固定其面孔，
 # 避免长指令让出镜人物失去原有相貌。
 _IDENTITY_ROLES = frozenset({"persona", "subject"})
@@ -230,6 +239,31 @@ def _facts_text(facts: dict[str, Any]) -> str:
         if str(value if value is not None else "").strip()
     }
     return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+
+
+def _delivery_hint(facts: dict[str, Any]) -> str:
+    """告诉模型媒体已经由插件直接发出去了。
+
+    完成通知轮原本只给了事实，模型分不清「图已经发好」和「图在某个目录等它去发」，
+    于是拿框架的文件工具去猜目录，最后白跑几次调用才回一句话。这里把结论说明白，
+    并且禁止它再发一遍（重复发送在群里就是刷屏）。
+    """
+    status = str(facts.get("status") or "")
+    delivery = str(facts.get("delivery") or "")
+    failed = str(facts.get("failed_count") or "")
+    tail = "不要调用任何工具，也不要在回复里用 <file> 或图片标签重发；只回一两句人设化的话。"
+    if status in ("succeeded", "partial"):
+        if delivery == "failed":
+            return "图片或视频这次没有发出去，情况写在上面的投递信息里。" + tail
+        text = "结果已经由插件直接发到这个会话里了，就在这条消息旁边。"
+        if delivery == "partial":
+            text = "有一部分结果已经由插件直接发到这个会话里了；没发出去的部分不要自己找文件补发。"
+        if failed:
+            text += f"另外有 {failed} 张没有成功。"
+        return text + tail
+    if status == "failed":
+        return "图片或视频这次没有发出去，情况写在上面的投递信息里。" + tail
+    return "这一轮只说明结果和下一步。" + tail
 
 
 def _notification_extra(event: Any) -> dict:
@@ -888,6 +922,8 @@ class AIImagePlugin(BasePlugin):
             "edit_image": ("edit_default_output", "1024x1024"),
             "generate_selfie": ("selfie_default_output", "768x1024"),
             "generate_image_batch": ("draw_default_output", "1024x1024"),
+            "edit_image_batch": ("edit_default_output", "1024x1024"),
+            "generate_selfie_batch": ("selfie_default_output", "768x1024"),
         }
         key, fallback = table.get(feature, ("", ""))
         return self._features(key, fallback) if key else fallback
@@ -1175,11 +1211,13 @@ class AIImagePlugin(BasePlugin):
         self, feature: str, fallback: list[ChainItem], *, provider: str = "", model: str = "",
         strict: bool | None = False, video_mode: str = "", require_edit: bool = False, require_tams_resource: bool = False,
     ) -> list[ChainItem]:
+        feature = BATCH_BASE_FEATURE.get(feature, feature)
         if strict is None:
             strict = False
         if type(strict) is not bool:
             raise models_mod.ModelSelectionError("strict 必须是布尔值")
         # 点名组和原 fallback 用同一准入检查；无资源要求时不额外传关键字。
+        feature = BATCH_BASE_FEATURE.get(feature, feature)
         resource_requirements = {"require_tams_resource": True} if require_tams_resource else {}
 
         def usable(item: ChainItem) -> bool:
@@ -1223,8 +1261,10 @@ class AIImagePlugin(BasePlugin):
             return self._video_chain()
         if feature == "edit_image":
             return self._edit_chain()
-        if feature == "generate_selfie":
+        if feature in ("generate_selfie", "generate_selfie_batch"):
             return self._selfie_chain()
+        if feature == "edit_image_batch":
+            return self._edit_chain()
         return self._image_chain("generate_image" if feature == "generate_image_batch" else feature)
 
     def _has_model_targets(self, feature: str) -> bool:
@@ -1388,6 +1428,7 @@ class AIImagePlugin(BasePlugin):
         strict: bool | None = None, video_mode: str = "", require_edit: bool = False, frozen_plan: list[dict] | None = None,
         require_tams_resource: bool = False,
     ) -> list[ChainItem]:
+        feature = BATCH_BASE_FEATURE.get(feature, feature)
         resource_requirements = {"require_tams_resource": True} if require_tams_resource else {}
         if frozen_plan is None:
             return self._select_model_chain(feature, fallback, provider=provider, model=model, strict=strict, video_mode=video_mode, require_edit=require_edit, **resource_requirements)
@@ -1925,11 +1966,15 @@ class AIImagePlugin(BasePlugin):
             "edit_image": (self._run_edit_image, False),
             "generate_selfie": (self._run_selfie, False),
             "generate_image_batch": (self._run_batch, True),
+            "edit_image_batch": (self._run_batch, True),
+            "generate_selfie_batch": (self._run_batch, True),
             "generate_video": (self._run_video, False),
         }
         return runners.get(kind, (self._run_generate, False))
 
-    def _ack_text(self, record: TaskRecord, message: str, event: Any = None) -> str:
+    def _ack_text(
+        self, record: TaskRecord, message: str, event: Any = None, *, note: str = ""
+    ) -> str:
         """只含事实的确认消息；message 仅保留给日志。"""
         logger.info("[aiimg] 接单回执 %s：%s", record.task_id, message)
         # 接单话术暂时停用，代码保留。恢复时把下面四行取消注释，并把
@@ -1957,6 +2002,8 @@ class AIImagePlugin(BasePlugin):
         }
         if record.size:
             payload["size"] = record.size
+        if note:
+            payload["note"] = note
         if event is not None:
             self._remember_ack(event, record.task_id)
         return json.dumps(payload, ensure_ascii=False)
@@ -2113,6 +2160,22 @@ class AIImagePlugin(BasePlugin):
                     "type": "string",
                     "description": "这次的修改意见，例如「人物再靠左一点」；只在 retry_last 时有意义",
                 },
+                "brief": {"type": "string", "description": "一句话需求，插件会拆成多条提示词；prompts 为空时使用"},
+                "provider": {"type": "string", "description": "连接ID；只有用户本轮原话点名连接时才填，没点名留空；点名优先，非strict失败后继续同名别名和链路。可与model合用限定入口"},
+                "model": {"type": "string", "description": "模型的准确别名或模型 ID（不是提示词preset）；只有用户本轮原话点名才填，没点名留空、不要沿用上一张或自己挑；说了名字就直接填，不要先查列表。不同连接可用同一个别名，按功能链顺序优先，可用provider指定连接"},
+                "strict": {"type": "boolean", "description": "用户明确只用时true：仅model锁同名组，加provider锁单入口；不填为普通优先，不确定已生成/投递仍停链"},
+                "size": {"type": "string", "description": "精确尺寸，如 1024x1024"},
+                "aspect_ratio": {"type": "string", "description": "比例，如 16:9 / 3:4"},
+                "resolution": {"type": "string", "description": "分辨率档位，1K/2K/4K"},
+                "preset": {"type": "string", "description": "预设提示词的名字，留空表示不用"},
+                "image": {
+                    "type": "string",
+                    "description": "留空按文字生成；'reply' 用引用图，'latest' 或 find_image 编号选本会话图片；本地路径须来自本轮消息、当前人设、已授权人物或本会话结果图",
+                },
+                "count": {
+                    "type": "integer",
+                    "description": "多张出图：一次要几张不一样的画面，1 到批量上限；只调用一次本工具，插件内部逐张出图，不要为此多次调用",
+                },
                 "prompts": {
                     "type": "array",
                     "items": {
@@ -2128,24 +2191,8 @@ class AIImagePlugin(BasePlugin):
                             },
                         ]
                     },
-                    "description": "多条提示词；每项是字符串或 {prompt, output}（output 写画幅，如 3:4）。按批量上限保留前几条；给了它就不用 brief",
-                },
-                "brief": {"type": "string", "description": "一句话需求，插件会拆成多条提示词；prompts 为空时使用"},
-                "count": {"type": "integer", "description": "批量规划条数，1 到批量上限；给 brief 但不填时默认 4，仅给 prompt 时 1 或不填只画一张"},
-                "provider": {"type": "string", "description": "连接ID；只有用户本轮原话点名连接时才填，没点名留空；点名优先，非strict失败后继续同名别名和链路。可与model合用限定入口"},
-                "model": {"type": "string", "description": "模型的准确别名或模型 ID（不是提示词preset）；只有用户本轮原话点名才填，没点名留空、不要沿用上一张或自己挑；说了名字就直接填，不要先查列表。不同连接可用同一个别名，按功能链顺序优先，可用provider指定连接"},
-                "strict": {"type": "boolean", "description": "用户明确只用时true：仅model锁同名组，加provider锁单入口；不填为普通优先，不确定已生成/投递仍停链"},
-                "size": {"type": "string", "description": "精确尺寸，如 1024x1024"},
-                "aspect_ratio": {"type": "string", "description": "比例，如 16:9 / 3:4"},
-                "resolution": {"type": "string", "description": "分辨率档位，1K/2K/4K"},
-                "preset": {"type": "string", "description": "预设提示词的名字，留空表示不用"},
-                "image": {
-                    "type": "string",
-                    "description": "留空按文字生成；'reply' 用引用图，'latest' 或 find_image 编号选本会话图片；本地路径须来自本轮消息、当前人设、已授权人物或本会话结果图",
-                },
-                "n": {
-                    "type": "integer",
-                    "description": "一次出几张，1 到 10；GIF 默认 1，SVG 只能是 1",
+                    "maxItems": 40,
+                    "description": "多张出图时自己写好的多条画面，一条一项；每项也能写成 {prompt, output} 指定画幅。用户只给一句话就别填，改用 count 让插件拆",
                 },
                 "quality": {
                     "type": "string",
@@ -2201,7 +2248,6 @@ class AIImagePlugin(BasePlugin):
         prompts: list[Any] | None = None,
         brief: str = "",
         image: str = "",
-        n: int | None = None,
         quality: str = "",
         complexity: str = "",
         background: str = "",
@@ -2220,12 +2266,6 @@ class AIImagePlugin(BasePlugin):
         # 弱模型常把 selfie / people 塞进文生图入口（那本是自拍和改图的参数）。
         # 照原话改道即可，别让原生 TypeError 把它逼去别的插件出图。
         if selfie or people:
-            if self._wants_batch(prompts, brief, count, ""):
-                return self._image_preflight_denied(
-                    "generate_selfie" if selfie else "edit_image",
-                    "自拍和带人出镜一次只做一张：同一画面要多张填 n，多张不同画面请分开调用；"
-                    "count、prompts、brief 是批量画新图用的",
-                )
             return await self.edit_image(
                 event,
                 prompt=prompt,
@@ -2237,7 +2277,9 @@ class AIImagePlugin(BasePlugin):
                 preset=preset,
                 people=people,
                 selfie=bool(selfie),
-                n=n,
+                count=count,
+                prompts=prompts,
+                brief=brief,
                 quality=quality,
                 complexity=complexity,
                 background=background,
@@ -2297,14 +2339,14 @@ class AIImagePlugin(BasePlugin):
         ):
             if str(value or "").strip():
                 params[key] = value
-        if n is not None:
-            params["n"] = n
         if output_compression != -1:
             params["output_compression"] = output_compression
         if frame_count is not None:
             params["frame_count"] = frame_count
         if frame_duration_ms is not None:
             params["frame_duration_ms"] = frame_duration_ms
+        # 1.1 起不再向上游传 n：旧任务里存的 n 丢掉，其余参数照旧沿用。
+        params.pop("n", None)
         try:
             image_params = self._image_params(**params)
         except (TypeError, ValueError) as exc:
@@ -2366,7 +2408,6 @@ class AIImagePlugin(BasePlugin):
     @staticmethod
     def _image_params(
         *,
-        n: int = 1,
         quality: str = "",
         complexity: str = "",
         background: str = "",
@@ -2378,7 +2419,6 @@ class AIImagePlugin(BasePlugin):
         formats: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         return build_image_params(
-            n=n,
             quality=quality,
             complexity=complexity,
             background=background,
@@ -2446,9 +2486,19 @@ class AIImagePlugin(BasePlugin):
                     "maxItems": 8,
                     "description": "本轮用户点到的自拍素材名字，照抄系统提示素材索引里的原文；用户没点名就留空，插件自己也会扫一遍原话",
                 },
-                "n": {
+                "count": {
                     "type": "integer",
-                    "description": "一次改出几张，1 到 10；不填就一张",
+                    "description": "多张出图：一次要几张不一样的画面，1 到批量上限；只调用一次本工具，插件内部逐张出图，不要为此多次调用",
+                },
+                "prompts": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 40,
+                    "description": "多张出图时自己写好的多条改法或自拍画面，一条一项；用户只给一句话就别填，改用 count",
+                },
+                "brief": {
+                    "type": "string",
+                    "description": "多张出图的一句话需求，由插件拆成多条；和 prompts 二选一",
                 },
                 "quality": {
                     "type": "string",
@@ -2496,7 +2546,9 @@ class AIImagePlugin(BasePlugin):
         people: list[str] | None = None,
         look: list[str] | None = None,
         selfie: bool = False,
-        n: int | None = None,
+        count: int = 0,
+        prompts: list[Any] | None = None,
+        brief: str = "",
         quality: str = "",
         complexity: str = "",
         background: str = "",
@@ -2547,16 +2599,57 @@ class AIImagePlugin(BasePlugin):
             resolution = str(resolution or "").strip() or reused["resolution"]
             if people is None and isinstance(source.extra.get("people"), list):
                 people = list(source.extra["people"])
+        # 多张出图：一次调用就在建任务前拆好条目，插件内部逐张出图，
+        # 聊天模型不需要为每一张再调一次工具。
+        batch_items: list[Any] = []
+        batch_requested = 0
+        batch_limit = 0
+        kind_use = kind
         prompt_default = False
-        if selfie and not str(prompt or "").strip():
+        if self._multi_request(prompts, brief, count):
+            if not self._feature_on("batch_enabled"):
+                return self._image_preflight_denied(kind, "功能关闭")
+            try:
+                batch_items = [item for item in self._batch_prompts(prompts)]
+            except ValueError as exc:
+                return self._image_preflight_denied(kind, str(exc))
+            try:
+                wanted = int(count or 0)
+            except (TypeError, ValueError):
+                wanted = 0
+            batch_limit = self._int_setting("section_queue", "batch_max_count", 8, minimum=1)
+            if not batch_items:
+                idea = str(brief or "").strip() or str(prompt or "").strip()
+                if not idea and selfie:
+                    # 「来 10 张自拍」常常不带画面描述：用内置默认画面当种子，
+                    # 让快速模型把它拆成十条不同的自拍。
+                    idea = _SELFIE_DEFAULT_PROMPT
+                    prompt_default = True
+                if not idea:
+                    return self._image_preflight_denied(kind, "多张出图需要说明画面内容")
+                # 上限在规划前就生效：不要让快速模型先拆出几百条再截断。
+                planned, problem = await self._plan_batch(
+                    idea, min(wanted, batch_limit) if wanted > 1 else wanted
+                )
+                if problem:
+                    return self._image_preflight_denied(kind, problem)
+                batch_items = [item for item in planned]
+            if not batch_items:
+                return self._image_preflight_denied(kind, "没有可用的画面提示词")
+            batch_requested = max(wanted, len(batch_items))
+            batch_items = batch_items[:batch_limit]
+            kind_use = "generate_selfie_batch" if selfie else "edit_image_batch"
+        if selfie and not batch_items and not str(prompt or "").strip():
             prompt = _SELFIE_DEFAULT_PROMPT
             prompt_default = True
-        elif not selfie and not retry_last and not str(prompt or "").strip():
+        elif (
+            not selfie and not retry_last and not batch_items
+            and not str(prompt or "").strip()
+        ):
             return self._image_preflight_denied(kind, "改图需要说明要改什么；自拍可以留空")
         try:
             wanted_roles = self._wanted_reference_roles(reference_roles)
             image_params = self._image_params(
-                n=n,
                 quality=quality,
                 complexity=complexity,
                 background=background,
@@ -2568,8 +2661,8 @@ class AIImagePlugin(BasePlugin):
             if retry_last:
                 merged = dict(reused["image_params"])
                 merged.update(image_params)
-                if n is not None:
-                    merged["n"] = n
+                # 1.1 起不再向上游传 n：旧任务里存的 n 丢掉，其余参数照旧沿用。
+                merged.pop("n", None)
                 image_params = self._image_params(**merged, formats=("png", "jpeg", "webp"))
         except (TypeError, ValueError) as exc:
             return self._image_preflight_denied(kind, str(exc))
@@ -2641,7 +2734,7 @@ class AIImagePlugin(BasePlugin):
                 allow_unnamed_model=bool(frozen_model_plan),
             )
             chain = self._choose_task_model_chain(
-                kind, self._selfie_chain() if selfie else self._edit_chain(),
+                kind_use, self._selfie_chain() if selfie else self._edit_chain(),
                 provider=provider, model=model, strict=strict, frozen_plan=frozen_model_plan,
             )
         except ValueError as exc:
@@ -2658,7 +2751,7 @@ class AIImagePlugin(BasePlugin):
         extra = self._task_extra(
             event,
             explicit=self._explicit(size, aspect_ratio, resolution),
-            default_output=self._default_output_for(kind),
+            default_output=self._default_output_for(kind_use),
             chain_items=[self._chain_item_dict(item) for item in chain],
         )
         if prompt_default:
@@ -2716,13 +2809,39 @@ class AIImagePlugin(BasePlugin):
             extra["preset"] = preset_name
             extra["preset_text"] = self._preset_map("edit").get(preset_name.lower(), "")
             extra["caller_prompt"] = caller_prompt
+        note = ""
+        if batch_items:
+            # 每条子项自己带画面；摄影棚素材块统一加在每条前面。
+            rebuilt: list[Any] = []
+            for item in batch_items:
+                text = str(item.get("prompt") if isinstance(item, dict) else item) or ""
+                text = text.strip()
+                merged_prompt = f"{studio_block}\n{text}" if studio_block and text else (text or studio_block)
+                if isinstance(item, dict) and item.get("output"):
+                    rebuilt.append({"prompt": merged_prompt, "output": str(item["output"])})
+                else:
+                    rebuilt.append(merged_prompt)
+            batch_items = rebuilt
+            first = batch_items[0]
+            prompt = str(first.get("prompt") if isinstance(first, dict) else first)
+            extra["prompts"] = batch_items
+            extra["batch_requested"] = batch_requested
+            extra["batch_limit"] = batch_limit
+            label = f"已加入{'自拍' if selfie else '改图'}批量队列（{len(batch_items)} 张）"
+            if batch_requested > batch_limit:
+                note = (
+                    f"你要了 {batch_requested} 张，一次最多 {batch_limit} 张，"
+                    f"这次按 {batch_limit} 张处理。"
+                )
+        else:
+            label = "已加入自拍队列" if selfie else "已加入改图队列"
         input_key = str(extra.get("input_image") or "")
         async with self._dedup_lock:
-            duplicate = self._duplicate_task(event, kind, prompt, extra, input_path=input_key)
+            duplicate = self._duplicate_task(event, kind_use, prompt, extra, input_path=input_key)
             if duplicate:
-                return self._duplicate_ack(duplicate, "已加入自拍队列" if selfie else "已加入改图队列", event)
+                return self._duplicate_ack(duplicate, label, event)
             record = self._store.create(
-                kind=kind,
+                kind=kind_use,
                 sid=event.sid,
                 user_id=self._user_id(event),
                 prompt=prompt,
@@ -2733,19 +2852,20 @@ class AIImagePlugin(BasePlugin):
             )
             # 锁内完成「查重→建任务→记占」：并发同输入只会有一条通过；
             # 提交失败或异常时撤销记占，后续同输入请求仍可重新尝试。
-            self._remember_task(event, kind, prompt, extra, record.task_id, input_path=input_key)
+            self._remember_task(event, kind_use, prompt, extra, record.task_id, input_path=input_key)
+        runner = self._run_batch if batch_items else (self._run_selfie if selfie else self._run_edit_image)
         try:
-            await self._submit(record, self._run_selfie if selfie else self._run_edit_image)
+            await self._submit(record, runner, is_batch=bool(batch_items))
         except (QueueClosedError, QueueFullError, UserLimitError) as exc:
-            self._forget_task(event, kind, prompt, extra, input_path=input_key, expected_task_id=record.task_id)
-            return self._queue_refusal(kind, exc)
+            self._forget_task(event, kind_use, prompt, extra, input_path=input_key, expected_task_id=record.task_id)
+            return self._queue_refusal(kind_use, exc)
         except asyncio.CancelledError:
-            self._forget_task(event, kind, prompt, extra, input_path=input_key, expected_task_id=record.task_id)
+            self._forget_task(event, kind_use, prompt, extra, input_path=input_key, expected_task_id=record.task_id)
             raise
         except Exception:
-            self._forget_task(event, kind, prompt, extra, input_path=input_key, expected_task_id=record.task_id)
+            self._forget_task(event, kind_use, prompt, extra, input_path=input_key, expected_task_id=record.task_id)
             raise
-        return self._ack_text(record, "已加入自拍队列" if selfie else "已加入改图队列", event)
+        return self._ack_text(record, label, event, note=note)
 
     async def generate_selfie(
         self,
@@ -2756,7 +2876,9 @@ class AIImagePlugin(BasePlugin):
         aspect_ratio: str = "",
         resolution: str = "",
         reference_roles: list[str] | None = None,
-        n: int | None = None,
+        count: int = 0,
+        prompts: list[Any] | None = None,
+        brief: str = "",
         quality: str = "",
         complexity: str = "",
         background: str = "",
@@ -2782,7 +2904,9 @@ class AIImagePlugin(BasePlugin):
             reference_roles=reference_roles,
             people=people,
             selfie=True,
-            n=n,
+            count=count,
+            prompts=prompts,
+            brief=brief,
             quality=quality,
             complexity=complexity,
             background=background,
@@ -2859,24 +2983,35 @@ class AIImagePlugin(BasePlugin):
             prompts = self._batch_prompts(prompts)
         except ValueError as exc:
             return self._denied("generate_image", str(exc))
+        limit = self._int_setting("section_queue", "batch_max_count", 8, minimum=1)
+        wanted = 0
+        try:
+            wanted = int(count or 0)
+        except (TypeError, ValueError):
+            wanted = 0
+        # 上限在规划前就生效：不要让快速模型先拆出几百条再截断。
+        wanted_cap = min(wanted, limit) if wanted > 1 else wanted
         if not prompts:
             idea = str(brief or "").strip()
             if idea:
-                planned, problem = await self._plan_batch(idea, count)
+                planned, problem = await self._plan_batch(idea, wanted_cap)
                 if problem:
                     return problem
                 prompts = planned
             elif int(count or 0) > 1 and str(prompt or "").strip():
-                planned, problem = await self._plan_batch(str(prompt).strip(), count)
+                planned, problem = await self._plan_batch(str(prompt).strip(), wanted_cap)
                 if problem:
                     return problem
                 prompts = planned
             elif str(prompt or "").strip():
                 prompts = [str(prompt).strip()]
-        limit = self._int_setting("section_queue", "batch_max_count", 8, minimum=1)
+        requested = max(wanted, len(prompts))
         prompts = prompts[:limit]
         if not prompts:
             return self._denied("generate_image", "没有提示词")
+        note = ""
+        if requested > limit:
+            note = f"你要了 {requested} 张，一次最多 {limit} 张，这次按 {limit} 张处理。"
         extra = self._task_extra(
             event,
             explicit=self._explicit(size, aspect_ratio, resolution),
@@ -2924,7 +3059,7 @@ class AIImagePlugin(BasePlugin):
         except Exception:
             self._forget_task(event, "generate_image_batch", first_prompt, extra, input_path=input_key, expected_task_id=record.task_id)
             raise
-        return self._ack_text(record, f"已加入批量队列（{len(prompts)} 张）", event)
+        return self._ack_text(record, f"已加入批量队列（{len(prompts)} 张）", event, note=note)
 
     @staticmethod
     def _multi_request(prompts: Any, brief: str, count: int) -> bool:
@@ -3045,7 +3180,7 @@ class AIImagePlugin(BasePlugin):
     @register.tool(
         name="generate_video",
         description=(
-            "生成 AI 视频，支持文生视频和图片关键帧；只走这个工具，别用框架或其他插件同名工具。"
+            "生成 AI 视频，支持文生视频和图片关键帧；别用其他同名工具。"
         ),
         params={
             "type": "object",
@@ -4312,7 +4447,7 @@ class AIImagePlugin(BasePlugin):
             if result.get("url"):
                 payload["kind"] = "video"
                 payload["media_count"] = 1
-        if self._store is not None and record.kind == "generate_image_batch":
+        if self._store is not None and record.kind in BATCH_KINDS:
             items = self._item_rows(record.task_id)
             if items:
                 done = sum(1 for item in items if item["state"] == "done")
@@ -4448,8 +4583,10 @@ class AIImagePlugin(BasePlugin):
                 layers.append({"name": "preset_prompt", "source": "plugin_config", "text": str(preset)})
         return layers
 
-    async def _run_edit_image(self, record: TaskRecord) -> dict:
-        execution = self._execution_token(record)
+    async def _run_edit_image(
+        self, record: TaskRecord, *, execution: tuple[str, str, int] | None = None
+    ) -> dict:
+        execution = execution or self._execution_token(record)
         self._assert_execution(execution)
         # 记录的身份槽位按规划顺序从 1 编号，
         # 并将原图计入其中；保存的参考图片列表不含原图，
@@ -4691,6 +4828,12 @@ class AIImagePlugin(BasePlugin):
                     size=record.size,
                     extra=extra,
                 )
+                if record.kind in ("edit_image_batch", "generate_selfie_batch"):
+                    # 每条子项的画面已经和摄影棚块拼在一起；分层里把摄影棚那截
+                    # 还回 studio_prompt，别让「调用者原话」带上插件加的字。
+                    studio = str(extra.get("studio_prompt") or "")
+                    if studio and sub.prompt.startswith(studio):
+                        extra["caller_prompt"] = sub.prompt[len(studio):].lstrip("\n").strip()
                 detail: dict[str, Any] = {
                     "created_at": sub.created_at,
                     "started_at": int(time.time()),
@@ -4703,14 +4846,24 @@ class AIImagePlugin(BasePlugin):
                     )
                     if execution is not None and not updated:
                         raise asyncio.CancelledError("任务执行权已失效，停止批次子项")
-                    source = str(extra.get("input_image") or "")
-                    images = [Path(source)] if source else None
-                    result = await self._run_image_chain(
-                        sub,
-                        kind="edit" if images else "generate",
-                        images=images,
-                        execution=execution,
-                    )
+                    if record.kind in ("edit_image_batch", "generate_selfie_batch"):
+                        # 改图与自拍要重算提示词分层和参考图槽位，
+                        # 交给各自执行器逐张跑，不绕过身份锁。
+                        runner = (
+                            self._run_selfie
+                            if record.kind == "generate_selfie_batch"
+                            else self._run_edit_image
+                        )
+                        result = await runner(sub, execution=execution)
+                    else:
+                        source = str(extra.get("input_image") or "")
+                        images = [Path(source)] if source else None
+                        result = await self._run_image_chain(
+                            sub,
+                            kind="edit" if images else "generate",
+                            images=images,
+                            execution=execution,
+                        )
                     self._assert_execution(execution)
                     detail.update(result)
                     media.extend(result.get("media") or [])
@@ -5677,7 +5830,9 @@ class AIImagePlugin(BasePlugin):
         except Exception:
             payload = {}
         partial_errors = payload.get("partial_errors") or []
-        if record.kind == "generate_image_batch" and partial_errors:
+        # 这里写全名而不引用模块常量：离线审计用例只抽取本方法，取不到模块级名字。
+        batch_kinds = ("generate_image_batch", "edit_image_batch", "generate_selfie_batch")
+        if record.kind in batch_kinds and partial_errors:
             logger.info(
                 "[aiimg] 批量任务 %s 部分完成：%d 张成功，%d 张失败",
                 record.task_id,
@@ -5961,11 +6116,23 @@ class AIImagePlugin(BasePlugin):
                     persist=False,
                 )
             )
-        for tool_name in TOOL_NAMES:
-            try:
-                req.tool_set.remove(tool_name)
-            except Exception:
-                pass
+        hint = _delivery_hint(facts)
+        if hint:
+            req.user_prompt.append(
+                Prompt(
+                    hint,
+                    name="aiimg_delivery_hint",
+                    source="aiimg",
+                    persist=False,
+                )
+            )
+        # 这一轮只需要一句话点评：工具全部收回，连框架自带的文件工具也不给。
+        # 框架的文件工具只认 data/files、data/temp、data/skills，而本插件的图存在
+        # 自己的数据目录里；留着它们，模型会先猜 data/temp、再猜会话工作区，
+        # 白跑几次调用才回一句话。
+        tools = getattr(req.tool_set, "tools", None)
+        if isinstance(tools, list):
+            req.tool_set.tools = []
         # 宿主只在构造请求时拍一次工具快照，移除后必须同步，否则模型仍会调用已移除的工具。
         kira_runtime.sync_request_tools(req)
 
@@ -6972,7 +7139,7 @@ class AIImagePlugin(BasePlugin):
                 offset=max(0, offset),
             )
             groups = store.list_items_for_tasks(
-                record.task_id for record in records if record.kind == "generate_image_batch"
+                record.task_id for record in records if record.kind in BATCH_KINDS
             )
             tasks: list[dict[str, Any]] = []
             for record in records:
@@ -7043,7 +7210,7 @@ class AIImagePlugin(BasePlugin):
             rows = []
             for record in records:
                 row = record.to_dict()
-                if record.kind == "generate_image_batch":
+                if record.kind in BATCH_KINDS:
                     row["items"] = self._store.list_items(record.task_id)
                 rows.append(row)
             return rows, total
