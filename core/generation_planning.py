@@ -49,6 +49,14 @@ def batch_prompts(items: Any) -> list[Any]:
     return cleaned
 
 
+# 多张出图且插件会逐张抽素材时，让规划模型只安排画面差异，
+# 不替用户决定穿什么、留什么发型——否则每张抽到的素材会和规划文本打架。
+_AVOID_LOOKS_HINT = (
+    "\n\n补充要求：不要写穿搭、发型、服装、配饰这些人物细节，也不要提任何素材名；"
+    "这些由插件逐张随机搭配。场景、动作、光线、构图、画幅照常变化。"
+)
+
+
 async def plan_batch(
     brief: str,
     count: int,
@@ -56,6 +64,7 @@ async def plan_batch(
     llm: TextLLMPort,
     batch_max_count: int = 8,
     logger: logging.Logger | None = None,
+    avoid_looks: bool = False,
 ) -> tuple[list[dict[str, str]], str]:
     """用一次文本请求拆分需求；失败只返回原提示，不自动重试。"""
     log = logger if logger is not None else logging.getLogger(__name__)
@@ -65,6 +74,8 @@ async def plan_batch(
     template = planner.DEFAULT_PLANNER_TEMPLATE
     ratios = planner.ratio_choices(planner.DEFAULT_RATIOS)
     request_text = planner.build_request(template, brief=brief, count=wanted, ratios=ratios)
+    if avoid_looks:
+        request_text += _AVOID_LOOKS_HINT
     try:
         text = await llm.complete([{"role": "user", "content": request_text}])
     except Exception as exc:

@@ -2192,6 +2192,170 @@ async def test_edit_batch_runs_each_item_through_the_edit_executor(plugin_module
     assert [fields["caller_prompt"] for _task_id, _text, fields in seen] == ["第一张", "第二张"]
 
 
+async def test_a_multi_picture_draw_rolls_a_scene_for_every_picture(
+    plugin_module, tmp_path, monkeypatch
+):
+    """文生图多张且随机开着：每条子项各抽一次画面层素材，父任务不带共用块。"""
+    data_dir = tmp_path / "data"
+    config = _plan_config(False)
+    config.setdefault("section_studio", {})
+    config["section_studio"].update({
+        "random_enabled": True,
+        "random_chance_style": 0,
+        "random_chance_hair": 0,
+        "random_chance_clothing": 0,
+        "random_chance_scene": 100,
+        "random_chance_action": 0,
+        "random_chance_expression": 0,
+        "random_chance_camera": 0,
+        "random_chance_item": 0,
+        "random_chance_unclassified": 0,
+    })
+    plugin = plugin_module.AIImagePlugin(_Ctx(data_dir), config)
+    plugin._data_dir = data_dir
+    await plugin.initialize()
+    captured = []
+
+    async def fake_submit(record, runner, **kwargs):
+        captured.append(record)
+        return record.task_id
+
+    plugin._submit = fake_submit
+    plugin._image_chain = lambda kind="generate_image": [
+        plugin_module.ChainItem(provider_id="p1")
+    ]
+    plugin._registry.get_backend = lambda provider_id: types.SimpleNamespace(
+        supports_edit=True
+    )
+    try:
+        await plugin.api_studio_save({"name": "海边", "prompt": "海边沙滩", "category": "scene"})
+        await plugin.api_studio_save({"name": "雨夜", "prompt": "下雨的夜晚街头", "category": "scene"})
+        ack = await plugin.generate_image(
+            _message_event(plugin_module), prompts=["窗边", "走廊尽头"]
+        )
+    finally:
+        await plugin.terminate()
+
+    assert json.loads(ack)["status"] == "accepted", ack
+    record = captured[0]
+    entries = record.extra["batch_items"]
+    assert len(entries) == 2
+    assert entries[0]["prompt"] != entries[1]["prompt"]
+    assert all("画面设定：" in entry["prompt"] for entry in entries)
+    assert "studio_prompt" not in record.extra
+
+
+async def test_each_batch_entry_gets_its_own_studio_block_and_references(
+    plugin_module, tmp_path, monkeypatch
+):
+    """逐张规划：每个条目带自己的素材块与原图，不再共用提交时那一套。"""
+    data_dir = tmp_path / "data"
+    base = _ref_file(data_dir / "base.png")
+    plugin = _plan_plugin(plugin_module, data_dir, False)
+    await plugin.initialize()
+    rolled = iter(["棚一", "棚二"])
+
+    def fake_block(text, people, look, *, edit_original=False):
+        return next(rolled), [{"name": "素材"}], []
+
+    async def fake_references(event, pairs, **kwargs):
+        return [(base, "base")], []
+
+    monkeypatch.setattr(plugin, "_studio_block", fake_block)
+    monkeypatch.setattr(plugin, "_plan_references", fake_references)
+    try:
+        entries = await plugin._batch_studio_entries(
+            _message_event(plugin_module),
+            ["窗边", "厨房"],
+            fixed=[],
+            base_pair=(base, "base"),
+            message_extras=[],
+            wanted_roles=[],
+            people_pairs=[],
+            people_sizes=[],
+            text="来两张",
+            look=None,
+            people_names=[],
+            edit_original=False,
+        )
+    finally:
+        await plugin.terminate()
+
+    assert [entry["prompt"] for entry in entries] == ["棚一\n窗边", "棚二\n厨房"]
+    assert [entry["caller_prompt"] for entry in entries] == ["窗边", "厨房"]
+    assert entries[0]["input_image"] == str(base.resolve())
+    assert entries[0]["studio"] == [{"name": "素材"}]
+
+
+async def test_batch_items_carry_their_own_materials_and_references(
+    plugin_module, tmp_path, monkeypatch
+):
+    """执行器把每条子项自己的素材块与参考图应用到该张，不串到别的图。"""
+    data_dir = tmp_path / "data"
+    first = _ref_file(data_dir / "first.png")
+    second = _ref_file(data_dir / "second.png")
+    plugin = _plan_plugin(plugin_module, data_dir, False)
+    await plugin.initialize()
+    seen = []
+
+    async def fake_edit(sub, *, execution=None):
+        seen.append((sub.prompt, dict(sub.extra)))
+        return {"media": [str(first.resolve())], "count": 1}
+
+    monkeypatch.setattr(plugin, "_run_edit_image", fake_edit)
+    try:
+        record = plugin._store.create(
+            kind="edit_image_batch",
+            sid="s1",
+            user_id="u1",
+            prompt="第一张",
+            provider="p1",
+            chain=["p1"],
+            size="",
+            extra={
+                "prompts": ["棚一\n第一张", "棚二\n第二张"],
+                "studio_prompt": "",
+                "caller_prompt": "",
+                "reference_images": [str(first.resolve())],
+                # 父任务带一套身份槽；子项自己重绑后，这套槽位不能沿用到这一张。
+                "identity_slots": [1],
+                "batch_items": [
+                    {
+                        "prompt": "棚一\n第一张",
+                        "studio_prompt": "棚一",
+                        "caller_prompt": "第一张",
+                        "reference_images": [str(first.resolve())],
+                        "reference_roles": ["base"],
+                        "input_image": str(first.resolve()),
+                        "base_index": 0,
+                        # 这一张没有身份槽，逐张规划会显式写 None 清掉父任务那套。
+                        "identity_slots": None,
+                    },
+                    {
+                        "prompt": "棚二\n第二张",
+                        "studio_prompt": "棚二",
+                        "caller_prompt": "第二张",
+                        "reference_images": [str(second.resolve())],
+                        "reference_roles": ["subject"],
+                        "reference_notes": ["第二张带的参考图"],
+                    },
+                ],
+            },
+        )
+        await plugin._run_batch(record)
+    finally:
+        await plugin.terminate()
+
+    assert [text for text, _fields in seen] == ["棚一\n第一张", "棚二\n第二张"]
+    assert [fields["caller_prompt"] for _text, fields in seen] == ["第一张", "第二张"]
+    assert seen[0][1]["input_image"] == str(first.resolve())
+    assert seen[1][1]["reference_images"] == [str(second.resolve())]
+    assert "input_image" not in seen[1][1]
+    assert "identity_slots" not in seen[0][1]
+    assert "people_slots" not in seen[0][1]
+    assert seen[1][1]["reference_notes"] == ["第二张带的参考图"]
+
+
 async def test_edit_image_selfie_without_prompt_uses_the_plugin_default(plugin_module, tmp_path):
     """自拍入口不传 prompt 也能提交，任务里记下这是插件补的默认画面。"""
     data_dir = tmp_path / "data"
