@@ -1022,3 +1022,44 @@ async def test_naming_the_outfit_yourself_leaves_the_dice_out_of_it(plugin_modul
     assert "毛衣" not in rows
     assert rows["海边"]["rolled"] is True
 
+
+async def test_asking_to_draw_from_the_wardrobe_ignores_the_random_switch(plugin_module, tmp_path):
+    """用户点名要抽时，开关关着也照抽：开关只决定插件要不要自己发挥。"""
+    plugin = await _start_rolling(plugin_module, tmp_path, **_CHANCES)
+    try:
+        await _shelf(plugin, name="白裙", category="clothing", prompt="白色连衣裙")
+        await _shelf(plugin, name="海边", category="scene", prompt="海边沙滩")
+        block, trace, _ = plugin._studio_block(
+            "从衣柜抽一套穿来自拍看看", ["self"], None
+        )
+    finally:
+        await plugin.terminate()
+
+    assert "白色连衣裙" in block
+    assert trace and all(row["rolled"] for row in trace)
+
+
+async def test_a_requested_draw_without_people_only_takes_picture_level_materials(
+    plugin_module, tmp_path
+):
+    """「抽个场景」这类没有人物出镜的要求，只抽画面层素材。"""
+    plugin = await _start_rolling(plugin_module, tmp_path, **_CHANCES)
+    try:
+        await _shelf(plugin, name="白裙", category="clothing", prompt="白色连衣裙")
+        await _shelf(plugin, name="海边", category="scene", prompt="海边沙滩")
+        block, trace, _ = plugin._studio_block("从素材库抽个场景画一只猫", [], None)
+    finally:
+        await plugin.terminate()
+
+    assert "海边沙滩" in block
+    assert "白色连衣裙" not in block
+    assert trace and all(row["category"] in studio_mod.PICTURE_LEVEL for row in trace)
+
+
+def test_the_draw_trigger_needs_a_material_target(plugin_module):
+    """「随机」本身不是抽素材：没有点名素材时仍然由开关决定。"""
+    assert plugin_module.AIImagePlugin._studio_roll_requested("从衣柜抽十套穿来")
+    assert plugin_module.AIImagePlugin._studio_roll_requested("随机挑几套衣服")
+    assert not plugin_module.AIImagePlugin._studio_roll_requested("随机画一只猫")
+    assert not plugin_module.AIImagePlugin._studio_roll_requested("画一只橘猫")
+

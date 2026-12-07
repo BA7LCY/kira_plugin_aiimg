@@ -55,6 +55,27 @@ async def test_batch_count_defaults_and_caps_before_one_request(count, limit, ex
 
 
 @pytest.mark.asyncio
+async def test_batch_can_tell_the_planner_to_leave_outfits_to_the_plugin():
+    """逐张抽素材时，规划只安排画面差异，不替用户写穿搭。"""
+    llm = _TextLLM(_reply(2))
+
+    await plan_batch("自拍十张", 2, llm=llm, avoid_looks=True)
+
+    content = llm.calls[0][0]["content"]
+    assert "不要写穿搭、发型、服装" in content
+    assert "逐张随机搭配" in content
+
+
+@pytest.mark.asyncio
+async def test_batch_keeps_the_plain_template_without_the_flag():
+    llm = _TextLLM(_reply(2))
+
+    await plan_batch("自拍十张", 2, llm=llm)
+
+    assert "不要写穿搭" not in llm.calls[0][0]["content"]
+
+
+@pytest.mark.asyncio
 async def test_batch_uses_builtin_template_and_real_ratio_spreading():
     llm = _TextLLM(json.dumps({"prompts": [
         {"prompt": "猫，正面近景", "aspect_ratio": "3:4"},

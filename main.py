@@ -148,6 +148,11 @@ BATCH_BASE_FEATURE = {
     "edit_image_batch": "edit_image",
     "generate_selfie_batch": "generate_selfie",
 }
+# 逐张规划后，这些槽位属于这一张自己的参考图；子项没给就清掉父任务那套。
+_BATCH_REFERENCE_KEYS = (
+    "input_image", "base_index", "reference_images", "reference_roles",
+    "identity_slots", "people_slots",
+)
 
 # 承载真实人物的图片槽位：身份锁固定其面孔，
 # 避免长指令让出镜人物失去原有相貌。
@@ -1400,6 +1405,9 @@ class AIImagePlugin(BasePlugin):
         return json.dumps({key: extra[key] for key in keys if key in extra}, ensure_ascii=False, sort_keys=True, default=str)
 
     def _model_options_from_item(self, item: dict, feature: str) -> dict | None:
+        # 批量种类只是「一次调用多张」的包装，快照仍按底层功能冻结；
+        # 直接把 generate_selfie_batch 当功能名校验会让每次批量都判定快照不可用。
+        feature = BATCH_BASE_FEATURE.get(feature, feature)
         options = item.get("model_options")
         reference = str(item.get("model") or "").strip()
         # 0.15 之前的任务或旧链项没有模型快照，按连接默认继续；只要出现快照，
@@ -1461,11 +1469,14 @@ class AIImagePlugin(BasePlugin):
 
     def _dedup_key(self, event: Any, kind: str, prompt: str, extra: dict, *, input_path: str = "") -> str:
         """构造去重键：同一用户、会话、类型、提示词与输出意图相同时视为重复。"""
+        # 随机抽素材的批次每张画面都不同，查重仍按用户原话判断，
+        # 否则同一句「来 10 张自拍」会被当成两个新请求各跑一批。
+        duplicate_text = str(extra.get("dedup_prompt") or prompt or "").strip()
         return self._debounce.make_key(
             self._user_id(event),
             self._group_id(event),
             kind,
-            str(prompt or "").strip(),
+            duplicate_text,
             input_path,
             self._request_tuning_key(extra),
             extra.get("default_output") or "",
@@ -2692,11 +2703,14 @@ class AIImagePlugin(BasePlugin):
             # 才作为原图。
             if input_path is not None and (not people_pairs or explicit_image):
                 base_pair = (Path(input_path), "base")
+        # 多张出图且要抽素材时，摄影棚块与参考图交给每条子项各算一次。
+        studio_text = turn_text if base_pair is not None else casting_text
+        per_item_studio = bool(batch_items) and self._studio_batch_roll(studio_text)
         studio_block, studio_trace, studio_images = "", [], []
-        if not retry_last:
+        if not retry_last and not per_item_studio:
             # 普通局部改图只依据原话点选素材，不把模型改写当成用户要求。
             studio_block, studio_trace, studio_images = self._studio_block(
-                turn_text if base_pair is not None else casting_text, people_names, look,
+                studio_text, people_names, look,
                 edit_original=base_pair is not None,
             )
         fixed.extend(people_pairs)
@@ -2721,13 +2735,10 @@ class AIImagePlugin(BasePlugin):
             return self._image_preflight_denied(kind, str(exc))
         if not kept:
             return self._image_preflight_denied(kind, "原图或人物参考图来源不明，请重新发送或检查人物库")
-        kept_paths = [path.resolve() for path, _role in kept]
-        base_index = -1
-        if base_pair is not None:
-            try:
-                base_index = kept_paths.index(base_pair[0].resolve())
-            except ValueError:
-                return self._image_preflight_denied(kind, "原图或人物参考图来源不明，请重新发送或检查人物库")
+        try:
+            binding = self._reference_binding(kept, base_pair, people_pairs, people_sizes)
+        except ValueError as exc:
+            return self._image_preflight_denied(kind, str(exc))
         try:
             provider, model, strict = self._request_model_selection(
                 event, provider=provider, model=model, strict=strict, frozen_model_plan=frozen_model_plan,
@@ -2762,37 +2773,7 @@ class AIImagePlugin(BasePlugin):
         if studio_block:
             extra["studio_prompt"] = studio_block
             extra["caller_prompt"] = caller_prompt
-        references = kept
-        if base_index >= 0:
-            extra["input_image"] = str(kept[base_index][0].resolve())
-            extra["base_index"] = base_index
-            references = kept[:base_index] + kept[base_index + 1:]
-        if references:
-            extra["reference_images"] = [str(path.resolve()) for path, _role in references]
-            extra["reference_roles"] = [role for _path, role in references]
-        if people_pairs:
-            people_paths = {path.resolve() for path, _role in people_pairs}
-            slots = [
-                index
-                for index, (path, _role) in enumerate(kept, start=1)
-                if path.resolve() in people_paths
-            ]
-            if slots:
-                extra["identity_slots"] = slots
-                # 逐人绑定：每人在规划顺序里占几张图。参考图一旦少了一张，
-                # 人数和图片就对不上，宁可整块放弃也不要绑错人。
-                kept_people = [
-                    path.resolve()
-                    for path, _role in kept
-                    if path.resolve() in people_paths
-                ]
-                if kept_people == [path.resolve() for path, _role in people_pairs]:
-                    bound: list[list[Any]] = []
-                    start = 0
-                    for key, label, count in people_sizes:
-                        bound.append([key, label, slots[start:start + count]])
-                        start += count
-                    extra["people_slots"] = bound
+        extra.update(binding)
         if people_names:
             extra["people"] = people_names
             if any(name == "self" for name in people_names):
@@ -2811,17 +2792,45 @@ class AIImagePlugin(BasePlugin):
             extra["caller_prompt"] = caller_prompt
         note = ""
         if batch_items:
-            # 每条子项自己带画面；摄影棚素材块统一加在每条前面。
-            rebuilt: list[Any] = []
-            for item in batch_items:
-                text = str(item.get("prompt") if isinstance(item, dict) else item) or ""
-                text = text.strip()
-                merged_prompt = f"{studio_block}\n{text}" if studio_block and text else (text or studio_block)
-                if isinstance(item, dict) and item.get("output"):
-                    rebuilt.append({"prompt": merged_prompt, "output": str(item["output"])})
-                else:
-                    rebuilt.append(merged_prompt)
-            batch_items = rebuilt
+            if per_item_studio:
+                # 每张各自一套素材与参考图；父任务只保存条目，不带共用的一套。
+                entries = await self._batch_studio_entries(
+                    event,
+                    batch_items,
+                    fixed=fixed,
+                    base_pair=base_pair,
+                    message_extras=message_extras,
+                    wanted_roles=wanted_roles,
+                    people_pairs=people_pairs,
+                    people_sizes=people_sizes,
+                    text=studio_text,
+                    look=look,
+                    people_names=people_names,
+                    edit_original=base_pair is not None,
+                )
+                batch_items = [
+                    (
+                        {"prompt": entry["prompt"], "output": str(entry["output"])}
+                        if entry.get("output")
+                        else entry["prompt"]
+                    )
+                    for entry in entries
+                ]
+                extra["batch_items"] = entries
+                # 每张画面都不同，查重仍按用户原话，避免同句重复提交各跑一批。
+                extra["dedup_prompt"] = caller_prompt
+            else:
+                # 每条子项自己带画面；摄影棚素材块统一加在每条前面。
+                rebuilt: list[Any] = []
+                for item in batch_items:
+                    text = str(item.get("prompt") if isinstance(item, dict) else item) or ""
+                    text = text.strip()
+                    merged_prompt = f"{studio_block}\n{text}" if studio_block and text else (text or studio_block)
+                    if isinstance(item, dict) and item.get("output"):
+                        rebuilt.append({"prompt": merged_prompt, "output": str(item["output"])})
+                    else:
+                        rebuilt.append(merged_prompt)
+                batch_items = rebuilt
             first = batch_items[0]
             prompt = str(first.get("prompt") if isinstance(first, dict) else first)
             extra["prompts"] = batch_items
@@ -2991,15 +3000,22 @@ class AIImagePlugin(BasePlugin):
             wanted = 0
         # 上限在规划前就生效：不要让快速模型先拆出几百条再截断。
         wanted_cap = min(wanted, limit) if wanted > 1 else wanted
+        roll_text = str(brief or "").strip() or str(prompt or "").strip()
+        # 要逐张抽素材时，规划只安排画面差异，不替用户定穿搭。
+        avoid_looks = self._studio_batch_roll(roll_text)
         if not prompts:
             idea = str(brief or "").strip()
             if idea:
-                planned, problem = await self._plan_batch(idea, wanted_cap)
+                planned, problem = await self._plan_batch(
+                    idea, wanted_cap, avoid_looks=avoid_looks
+                )
                 if problem:
                     return problem
                 prompts = planned
             elif int(count or 0) > 1 and str(prompt or "").strip():
-                planned, problem = await self._plan_batch(str(prompt).strip(), wanted_cap)
+                planned, problem = await self._plan_batch(
+                    str(prompt).strip(), wanted_cap, avoid_looks=avoid_looks
+                )
                 if problem:
                     return problem
                 prompts = planned
@@ -3009,6 +3025,34 @@ class AIImagePlugin(BasePlugin):
         prompts = prompts[:limit]
         if not prompts:
             return self._denied("generate_image", "没有提示词")
+        # 多张文生图逐张抽画面层素材：文生图没有参考图通路，只拼文字块，
+        # 也不抽发型、衣服这些人物层素材（画面里没有人）。
+        per_item_studio = len(prompts) > 1 and avoid_looks
+        entries: list[dict[str, Any]] = []
+        if per_item_studio:
+            rebuilt: list[Any] = []
+            for item in prompts:
+                raw = item.get("prompt") if isinstance(item, dict) else item
+                body = str(raw or "").strip()
+                told = f"{roll_text}\n{body}" if roll_text and body else (body or roll_text)
+                block, trace, _images = self._studio_block(
+                    told, [], None, roll_picture=True
+                )
+                merged_prompt = f"{block}\n{body}" if block and body else (body or block)
+                entry: dict[str, Any] = {"prompt": merged_prompt}
+                if isinstance(item, dict) and item.get("output"):
+                    entry["output"] = str(item["output"])
+                if trace:
+                    entry["studio"] = trace
+                if block:
+                    entry["studio_prompt"] = block
+                    entry["caller_prompt"] = body
+                entries.append(entry)
+                if entry.get("output"):
+                    rebuilt.append({"prompt": merged_prompt, "output": entry["output"]})
+                else:
+                    rebuilt.append(merged_prompt)
+            prompts = rebuilt
         note = ""
         if requested > limit:
             note = f"你要了 {requested} 张，一次最多 {limit} 张，这次按 {limit} 张处理。"
@@ -3020,6 +3064,10 @@ class AIImagePlugin(BasePlugin):
             chain_items=[self._chain_item_dict(item) for item in chain],
         )
         self._attach_model_plan(extra, chain, provider=provider, model=model, strict=strict)
+        if per_item_studio:
+            extra["batch_items"] = entries
+            # 每张画面都不同，查重仍按用户原话，避免同句重复提交各跑一批。
+            extra["dedup_prompt"] = roll_text
         if image_params:
             extra["image_params"] = dict(image_params)
         if retry_of:
@@ -3084,7 +3132,9 @@ class AIImagePlugin(BasePlugin):
         """归一化批次条目；模型把 prompts 写成一段文字时按行当多个画面。"""
         return generation_planning_mod.batch_prompts(items)
 
-    async def _plan_batch(self, brief: str, count: int) -> tuple[list[dict[str, str]], str]:
+    async def _plan_batch(
+        self, brief: str, count: int, *, avoid_looks: bool = False
+    ) -> tuple[list[dict[str, str]], str]:
         """只接当前快模型与配置；数量规划和提示词解析由纯业务模块负责。"""
         def get_client():
             getter = getattr(self.ctx, "get_default_fast_llm_client", None)
@@ -3105,6 +3155,7 @@ class AIImagePlugin(BasePlugin):
             llm=llm,
             batch_max_count=self._int_setting("section_queue", "batch_max_count", 8, minimum=1),
             logger=logger,
+            avoid_looks=avoid_looks,
         )
 
     @register.tool(
@@ -4329,6 +4380,139 @@ class AIImagePlugin(BasePlugin):
         )
         return [(item.path, item.role) for item in planned], notes
 
+    @staticmethod
+    def _reference_binding(
+        kept: list[tuple[Path, str]],
+        base_pair: tuple[Path, str] | None,
+        people_pairs: list[tuple[Path, str]],
+        people_sizes: Any,
+    ) -> dict[str, Any]:
+        """把规划后的参考图拆成输入图、参考图与人物槽位。
+
+        多张出图时每张各自规划一次，这里只做纯计算，两条路径共用同一套规则。
+        """
+        kept_paths = [path.resolve() for path, _role in kept]
+        out: dict[str, Any] = {}
+        base_index = -1
+        if base_pair is not None:
+            try:
+                base_index = kept_paths.index(base_pair[0].resolve())
+            except ValueError as exc:
+                raise ValueError(
+                    "原图或人物参考图来源不明，请重新发送或检查人物库"
+                ) from exc
+            out["input_image"] = str(kept[base_index][0].resolve())
+            out["base_index"] = base_index
+        references = (
+            kept if base_index < 0 else kept[:base_index] + kept[base_index + 1:]
+        )
+        if references:
+            out["reference_images"] = [
+                str(path.resolve()) for path, _role in references
+            ]
+            out["reference_roles"] = [role for _path, role in references]
+        if people_pairs:
+            people_paths = {path.resolve() for path, _role in people_pairs}
+            slots = [
+                index
+                for index, (path, _role) in enumerate(kept, start=1)
+                if path.resolve() in people_paths
+            ]
+            if slots:
+                out["identity_slots"] = slots
+                # 逐人绑定：每人在规划顺序里占几张图。参考图一旦少了一张，
+                # 人数和图片就对不上，宁可整块放弃也不要绑错人。
+                kept_people = [
+                    path.resolve()
+                    for path, _role in kept
+                    if path.resolve() in people_paths
+                ]
+                if kept_people == [path.resolve() for path, _role in people_pairs]:
+                    bound: list[list[Any]] = []
+                    start = 0
+                    for key, label, count in people_sizes:
+                        bound.append([key, label, slots[start:start + count]])
+                        start += count
+                    out["people_slots"] = bound
+        return out
+
+    async def _batch_studio_entries(
+        self,
+        event: Any,
+        batch_items: list[Any],
+        *,
+        fixed: list[tuple[Path, str]],
+        base_pair: tuple[Path, str] | None,
+        message_extras: list[Path],
+        wanted_roles: Any,
+        people_pairs: list[tuple[Path, str]],
+        people_sizes: Any,
+        text: str,
+        look: Any,
+        people_names: list[str],
+        edit_original: bool,
+    ) -> list[dict[str, Any]]:
+        """多张出图：每条子项各抽一次素材、各自规划参考图。
+
+        单张规划失败只退回提交时那一套参考图，不让整批失败。
+        """
+        entries: list[dict[str, Any]] = []
+        required = [path for path, _role in fixed]
+        attached = [(path, "subject") for path in message_extras]
+        for item in batch_items:
+            raw = item.get("prompt") if isinstance(item, dict) else item
+            body = str(raw or "").strip()
+            told = f"{text}\n{body}" if text and body else (body or text)
+            block, trace, images = self._studio_block(
+                told, people_names, look, edit_original=edit_original
+            )
+            merged_prompt = f"{block}\n{body}" if block and body else (body or block)
+            entry: dict[str, Any] = {}
+            if merged_prompt:
+                entry["prompt"] = merged_prompt
+            if isinstance(item, dict) and item.get("output"):
+                entry["output"] = str(item["output"])
+            if trace:
+                entry["studio"] = trace
+            if block:
+                entry["studio_prompt"] = block
+                entry["caller_prompt"] = body
+            notes: list[str] = []
+            try:
+                kept, notes = await self._plan_references(
+                    event,
+                    [*fixed, *attached, *images],
+                    max_images=people_mod.MAX_TOTAL_REFERENCES,
+                    required_paths=required,
+                    trim_excess=True,
+                    temporary_roles=list(wanted_roles or []),
+                )
+            except ValueError as exc:
+                # 单张参考图规划失败不连累整批：这一张沿用提交时的参考图。
+                logger.warning(
+                    "[aiimg] 第 %s 张的参考图规划失败，沿用原来的参考图：%s",
+                    len(entries) + 1, exc,
+                )
+            else:
+                try:
+                    binding = self._reference_binding(
+                        kept, base_pair, people_pairs, people_sizes
+                    )
+                except ValueError as exc:
+                    logger.warning(
+                        "[aiimg] 第 %s 张的原图定位失败，沿用原来的参考图：%s",
+                        len(entries) + 1, exc,
+                    )
+                else:
+                    # 这一张的槽位与参考图自成一套：父任务里没被覆盖到的键要显式清掉，
+                    # 否则上一套身份槽会指向这一张的图片。
+                    for key in _BATCH_REFERENCE_KEYS:
+                        binding.setdefault(key, None)
+                    entry.update(binding)
+            entry["reference_notes"] = notes or None
+            entries.append(entry)
+        return entries
+
     async def _resolve_input_image(
         self, event: KiraMessageBatchEvent, image: str, *, allow_latest: bool = True
     ) -> Path | None:
@@ -4813,6 +4997,19 @@ class AIImagePlugin(BasePlugin):
             nonlocal provider, model, size
             async with semaphore:
                 extra = dict(record.extra)
+                # 逐张抽素材时，每条子项带自己的画面块与参考图；没有就用父任务那套。
+                rows = record.extra.get("batch_items")
+                if isinstance(rows, list) and index < len(rows):
+                    row = rows[index]
+                    if isinstance(row, dict):
+                        for key, value in row.items():
+                            if key in ("prompt", "output"):
+                                continue
+                            if value is None:
+                                # 这一张自己重新绑过参考图，父任务那套槽位不再适用。
+                                extra.pop(key, None)
+                                continue
+                            extra[key] = value
                 # 只给本批派生记录标注父号，不改父任务或短期引用归属。
                 extra["_gallery_parent_task_id"] = record.task_id
                 if plan_output:
@@ -6242,6 +6439,28 @@ class AIImagePlugin(BasePlugin):
         req.system_prompt.append(Prompt(content, name=name, source="aiimg", persist=False))
 
     # -- 摄影棚 ----------------------------------------------------------
+    # 用户原话里明确点了素材，就算随机开关关着也照抽一次；
+    # 开关只管「插件要不要自己决定」，不管「用户已经点名要抽」。
+    _STUDIO_ROLL_WORDS = ("抽", "随机", "随便挑", "随便来", "挑一", "挑几", "选一", "选几")
+    _STUDIO_ROLL_TARGETS = (
+        "衣柜", "素材", "摄影棚", "穿搭", "衣服", "服装", "发型", "场景",
+        "风格", "样子", "套",
+    )
+
+    @staticmethod
+    def _studio_roll_requested(text: str) -> bool:
+        """用户原话是否明确要一套素材，例如「从衣柜抽十套穿来」。"""
+        body = str(text or "")
+        if not body:
+            return False
+        if not any(word in body for word in AIImagePlugin._STUDIO_ROLL_WORDS):
+            return False
+        return any(word in body for word in AIImagePlugin._STUDIO_ROLL_TARGETS)
+
+    def _studio_batch_roll(self, text: str) -> bool:
+        """多张出图时是否逐张重抽素材：随机开着，或用户明确要求抽。"""
+        return self._studio_random_on() or self._studio_roll_requested(text)
+
     def _studio_random_on(self) -> bool:
         """开关位于素材库设置卡中，默认关闭，需主动开启。"""
         value = self._cfg("section_studio", "random_enabled")
@@ -6274,7 +6493,8 @@ class AIImagePlugin(BasePlugin):
         return labels
 
     def _studio_block(
-        self, text: str, people: Any, look: Any, *, edit_original: bool = False
+        self, text: str, people: Any, look: Any, *, edit_original: bool = False,
+        roll_picture: bool = False,
     ) -> tuple[str, list[dict[str, Any]], list[tuple[Path, str]]]:
         """将用户点名的素材整理为两个短段落。
 
@@ -6305,8 +6525,21 @@ class AIImagePlugin(BasePlugin):
         merged = studio_mod.merge_mentions(scanned, chosen)
         # 画面里没有人时，发型/衣服/动作这些人物级素材抽了也没处放；
         # 只让场景、画风、物品、机位继续由原话点名，不再随机补人物描述。
-        if not edit_original and self._studio_random_on() and cast:
-            merged = [*merged, *self._studio_roll(items, body, merged)]
+        # 用户点名要抽时不受开关限制；画面里没有人物就只抽画面层素材，
+        # 免得把发型、衣服塞进一个没有人的画面。roll_picture 只给多张文生图用。
+        requested = self._studio_roll_requested(body)
+        allow = requested or (
+            self._studio_random_on() and (bool(cast) or roll_picture)
+        )
+        if not edit_original and allow:
+            # 明确要抽时不再按关键词避让「场景」「穿」这类分类词，
+            # 否则「抽个场景」「抽套穿来」会把自己想要的那类屏蔽掉。
+            merged = [
+                *merged,
+                *self._studio_roll(
+                    items, "" if requested else body, merged, picture_only=not cast
+                ),
+            ]
         if not merged:
             return "", [], []
         block, trace = studio_mod.compose_block(
@@ -6325,7 +6558,8 @@ class AIImagePlugin(BasePlugin):
         return dice_mod.chances(section if isinstance(section, dict) else {})
 
     def _studio_roll(
-        self, items: list[studio_mod.Fragment], text: str, merged: Any
+        self, items: list[studio_mod.Fragment], text: str, merged: Any, *,
+        picture_only: bool = False,
     ) -> list[studio_mod.Mention]:
         """为本张图片重新抽取，可取任意类别中的一个或全部。
 
@@ -6333,12 +6567,16 @@ class AIImagePlugin(BasePlugin):
         这里出错时，只会失去图片的额外素材，
         不会让图片任务本身失败。
         """
+        skip = {hit.item.category for hit in merged}
+        if picture_only:
+            # 画面里没有人物时，人物层素材抽了也无处落脚。
+            skip |= set(studio_mod.PERSON_LEVEL)
         try:
             picked = dice_mod.Dice(self._data_dir).roll(
                 items,
                 chances=self._studio_chances(),
                 text=text,
-                skip={hit.item.category for hit in merged},
+                skip=skip,
             )
         except Exception as exc:
             logger.warning("[aiimg] 随机素材抽不出来，这一张不用素材：%s", exc)

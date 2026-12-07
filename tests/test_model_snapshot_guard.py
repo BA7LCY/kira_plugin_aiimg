@@ -142,6 +142,27 @@ def test_frozen_snapshot_requires_every_envelope_field(plugin_module, tmp_path, 
         plugin._model_options_from_item(item, "generate_image")
 
 
+@pytest.mark.parametrize(
+    ("kind", "feature"),
+    [
+        ("generate_image_batch", "generate_image"),
+        ("edit_image_batch", "edit_image"),
+        ("generate_selfie_batch", "generate_selfie"),
+    ],
+)
+def test_batch_kinds_validate_against_the_feature_they_came_from(
+    plugin_module, tmp_path, kind, feature
+):
+    """批量只是多张的包装：子项快照按底层功能校验，不能按批量种类名。"""
+    plugin = _static_plugin(plugin_module, tmp_path)
+    chain = plugin._select_model_chain(
+        feature, plugin._image_chain(feature), model="Shared model", strict=True
+    )
+    item = plugin._chain_item_dict(chain[0])
+
+    assert plugin._model_options_from_item(item, kind) == item["model_options"]
+
+
 def test_removed_connection_is_not_recovered_from_stale_registry(plugin_module, tmp_path):
     plugin, _ = frozen_item(plugin_module, tmp_path)
     plugin.plugin_cfg["providers"] = []
