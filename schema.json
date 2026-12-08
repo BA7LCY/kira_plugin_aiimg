@@ -106,7 +106,7 @@
         "type": "textarea",
         "name": "结果通知提示词",
         "default": "",
-        "note": "任务结束后交给模型的指令，成功、失败、部分失败共用这一条。留空时只给事实：任务号、类型、status（succeeded / failed / partial）、尺寸、失败类别、投递情况。可用 {{task_id}}、{{kind}}、{{status}}、{{size}}、{{model}}、{{error_kind}}、{{count}}、{{delivery}}、{{image_ref}}。填了 = 人设 + 你写的指令；留空 = 人设 + 插件给的最小事实。"
+        "note": "任务结束后交给模型的指令，成功、失败、部分失败共用这一条。留空时只给事实：任务号、类型、status（succeeded / failed / partial）、几张、发出去几张、失败几张、失败类别、投递情况。提示词不进这一轮——模型看不到图，照着提示词描述画面等于编造。可用 {{task_id}}、{{kind}}、{{status}}、{{count}}、{{sent_count}}、{{failed_count}}、{{delivery}}、{{provider}}、{{size}}、{{error_kind}}；provider、size、error_kind 只在失败通知里出现。填了 = 人设 + 你写的指令；留空 = 人设 + 插件给的最小事实。"
       },
       "draw_presets": {
         "type": "textarea",

@@ -301,6 +301,9 @@ def _delivery_hint(facts: dict[str, Any]) -> str:
         text = "结果已经由插件直接发到这个会话里了，就在这条消息旁边。"
         if delivery == "partial":
             text = "有一部分结果已经由插件直接发到这个会话里了；没发出去的部分不要自己找文件补发。"
+        # 通知轮里模型看不到图，只拿到几张和投递结果；没有这句它会把提示词
+        # 当成画面描述照抄一遍，等于凭空编造自己没看到的细节。
+        text += "只说明结果，不要描述画面内容——你看不到图，照着提示词描绘等于编造。"
         if failed:
             text += f"另外有 {failed} 张没有成功。"
         return text + tail
@@ -6244,11 +6247,27 @@ class AIImagePlugin(BasePlugin):
             )
             facts["delivery"] = "partial" if report.partial else "failed"
         try:
+            # 图片/视频已经由 _send_media 直接投递；通知轮只交文字事实。
+            # 把同一批元素再塞进合成消息，会让模型请求与会话记忆都带上这些图，
+            # 之后每一轮都要重新读盘、校验、转码、上传，图越多越慢。
+            # 提示词和尺寸同样不进这一轮：模型看不到图，拿着提示词只会照着
+            # 文字把画面描述一遍；只留几张、成没成、发出去几张。
+            notify_facts: dict[str, str] = {
+                "task_id": facts["task_id"],
+                "kind": facts["kind"],
+                "status": facts["status"],
+            }
+            for key in ("count", "failed_count", "delivery"):
+                if facts.get(key):
+                    notify_facts[key] = facts[key]
+            sent_count = int(getattr(report, "sent", 0) or 0)
+            if sent_count and not getattr(report, "unknown", False):
+                notify_facts["sent_count"] = str(sent_count)
             published = await self._publish_notification(
                 record,
-                elements,
+                [Text(_facts_text(notify_facts))],
                 template,
-                facts,
+                notify_facts,
                 template_key="result_notification_prompt",
             )
         except Exception as exc:
