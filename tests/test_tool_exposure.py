@@ -471,6 +471,13 @@ def _task(**kwargs):
 
 
 def _progress_hint(req):
+    for prompt in req.user_prompt:
+        if getattr(prompt, "name", "") == "aiimg_progress":
+            return prompt.content
+    return ""
+
+
+def _progress_hint_in_system(req):
     for prompt in req.system_prompt:
         if getattr(prompt, "name", "") == "aiimg_progress":
             return prompt.content
@@ -500,6 +507,8 @@ async def test_progress_question_reports_running_batch_counts(plugin_module, tmp
     assert "本会话还有 1 个任务在跑" in hint
     assert "自拍批量 0e581648d543" in hint and "已出 3/4" in hint
     assert "manage_background_exec" in hint and "list_files" in hint
+    # 进度每轮都变，放进 system 会让前缀缓存从 system 之后整段失效。
+    assert _progress_hint_in_system(req) == ""
 
 
 async def test_progress_question_falls_back_to_the_last_task(plugin_module, tmp_path):
@@ -541,3 +550,15 @@ async def test_progress_hint_stays_out_of_unrelated_turns(plugin_module, tmp_pat
     req = _request([])
     await plugin._inject_task_progress(event, req)
     assert _progress_hint(req) == ""
+async def test_tool_results_tell_the_model_to_speak_in_its_own_words(plugin_module, tmp_path):
+    """工具结果里的下一步要说人话，否则模型会把 JSON 字段原样念给用户。"""
+    plugin = _plugin(plugin_module, tmp_path)
+    accepted = json.loads(plugin._ack_text(_task(size="1024x1024"), "已加入生图队列", None))
+    assert accepted["status"] == "accepted"
+    assert "用你自己的话" in accepted["next_step"]
+    denied = json.loads(plugin._denied("generate_image", "白名单"))
+    assert denied["status"] == "denied" and "用你自己的话" in denied["next_step"]
+    queried = json.loads(
+        plugin._query_ok("list_image_models", {"items": []}, next_step="把 items 里的 name 填进 model。")
+    )
+    assert queried["ok"] is True and "用你自己的话" in queried["next_step"]
