@@ -183,3 +183,35 @@ class TestPlan:
         ]
         assert planner.describe(items) == "3 条（1:1、3:4、默认）"
         assert planner.describe([]) == "0 条"
+
+class TestDefaultTemplate:
+    def test_build_request_without_frames_asks_for_no_aspect_ratio(self):
+        text = planner.build_request(None, brief="雨夜街头", count=3)
+
+        assert "不要写画幅、比例或尺寸" in text
+        assert "雨夜街头" in text
+        assert "至少用两种不同画幅" not in text
+        assert "1:1" not in text and "3:4" not in text
+
+    def test_build_request_with_frames_asks_for_variety(self):
+        text = planner.build_request(
+            None, brief="雨夜街头", count=3, ratios=["1:1", "16:9"]
+        )
+
+        assert "至少用两种不同画幅" in text
+        assert "1:1、16:9" in text
+
+    def test_plan_drops_frames_when_none_are_offered(self):
+        reply = '{"prompts": [{"prompt": "a", "aspect_ratio": "3:4"}, {"prompt": "b"}]}'
+
+        items = planner.plan(reply, count=2)
+
+        assert [(item.prompt, item.aspect_ratio) for item in items] == [("a", ""), ("b", "")]
+
+    def test_plan_spreads_frames_when_offered(self):
+        reply = '{"prompts": [{"prompt": "a"}, {"prompt": "b"}]}'
+
+        items = planner.plan(reply, count=2, ratios=["1:1", "16:9"])
+
+        assert [item.aspect_ratio for item in items] == ["1:1", "16:9"]
+

@@ -1,7 +1,8 @@
 """将一条简短需求拆成多条不同的图片提示词。
 
-对话模型已经理解用户意图，这里只把一句话拆成取景、光线、画风不同的提示词，
-并分配不同画幅，避免批量结果全是同一张方图的变体。
+对话模型已经理解用户意图，这里只把一句话拆成取景、光线、画风不同的提示词。
+画幅默认不参与规划：批量与单张走同一条默认画幅链（链路 > 服务商 > 设置），
+只有用户明确要求不同画幅时才分配并铺开。
 
 本模块只做纯计算：构造请求、解析回复、分配画幅。网络调用放在插件层。
 """
@@ -15,6 +16,18 @@ from dataclasses import dataclass
 DEFAULT_RATIOS: tuple[str, ...] = ("1:1", "3:4", "4:3", "16:9", "9:16")
 
 DEFAULT_PLANNER_TEMPLATE = (
+    "把下面这句需求拆成 {{count}} 条互不相同的出图提示词。\n"
+    "要求：\n"
+    "1. 每条直接描述画面，不要编号，不要解释，不要写「提示词」「画面」这类前缀。\n"
+    "2. 主体保持一致，但角度、景别、光线、构图、风格至少有三项互不相同。\n"
+    "3. 不要写画幅、比例或尺寸，画幅由插件统一决定。\n"
+    "只输出 JSON，不要别的文字：\n"
+    '{"prompts": [{"prompt": "..."}]}\n'
+    "需求：{{brief}}"
+)
+
+# 只有用户明确要「不同画幅 / 各种比例」时才用这一版，并要求真的铺开。
+RATIO_PLANNER_TEMPLATE = (
     "把下面这句需求拆成 {{count}} 条互不相同的出图提示词。\n"
     "要求：\n"
     "1. 每条直接描述画面，不要编号，不要解释，不要写「提示词」「画面」这类前缀。\n"
@@ -67,14 +80,15 @@ def build_request(
     *,
     brief: str,
     count: int,
-    ratios: list[str],
+    ratios: list[str] | None = None,
 ) -> str:
-    """渲染规划模板；空模板使用内置默认值。"""
-    body = str(template or "").strip() or DEFAULT_PLANNER_TEMPLATE
+    """渲染规划模板；空模板按要不要画幅选内置默认值。"""
+    fallback = RATIO_PLANNER_TEMPLATE if ratios else DEFAULT_PLANNER_TEMPLATE
+    body = str(template or "").strip() or fallback
     text = body
     for token, value in (
         ("{{count}}", str(max(1, int(count)))),
-        ("{{ratios}}", "、".join(ratios)),
+        ("{{ratios}}", "、".join(ratios or [])),
         ("{{brief}}", str(brief or "").strip()),
     ):
         text = text.replace(token, value)
@@ -241,10 +255,13 @@ def plan(
     text: str,
     *,
     count: int,
-    ratios: list[str],
+    ratios: list[str] | None = None,
 ) -> list[PlannedPrompt]:
-    """解析规划回复，并让画幅尽量多样。"""
-    return spread_ratios(parse_plan(text, count=count, ratios=ratios), ratios)
+    """解析规划回复。只有给了画幅候选时才铺开，否则画幅一律留空。"""
+    items = parse_plan(text, count=count, ratios=list(ratios or []))
+    if not ratios:
+        return [PlannedPrompt(prompt=item.prompt) for item in items]
+    return spread_ratios(items, list(ratios))
 
 
 def describe(items: list[PlannedPrompt]) -> str:
