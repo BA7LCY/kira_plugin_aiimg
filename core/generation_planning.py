@@ -53,7 +53,7 @@ def batch_prompts(items: Any) -> list[Any]:
 # 不替用户决定穿什么、留什么发型——否则每张抽到的素材会和规划文本打架。
 _AVOID_LOOKS_HINT = (
     "\n\n补充要求：不要写穿搭、发型、服装、配饰这些人物细节，也不要提任何素材名；"
-    "这些由插件逐张随机搭配。场景、动作、光线、构图、画幅照常变化。"
+    "这些由插件逐张随机搭配。场景、动作、光线、构图照常变化。"
 )
 
 
@@ -65,14 +65,19 @@ async def plan_batch(
     batch_max_count: int = 8,
     logger: logging.Logger | None = None,
     avoid_looks: bool = False,
+    vary_ratios: bool = False,
 ) -> tuple[list[dict[str, str]], str]:
-    """用一次文本请求拆分需求；失败只返回原提示，不自动重试。"""
+    """用一次文本请求拆分需求；失败只返回原提示，不自动重试。
+
+    画幅默认不进规划：批量与单张走同一条默认画幅链，只有调用方明确
+    要求不同画幅时才让规划分配并铺开。
+    """
     log = logger if logger is not None else logging.getLogger(__name__)
     limit = int(batch_max_count or 8)
     wanted = int(count or 0) or 4
     wanted = max(1, min(wanted, limit))
-    template = planner.DEFAULT_PLANNER_TEMPLATE
-    ratios = planner.ratio_choices(planner.DEFAULT_RATIOS)
+    ratios = planner.ratio_choices(planner.DEFAULT_RATIOS) if vary_ratios else []
+    template = planner.RATIO_PLANNER_TEMPLATE if vary_ratios else planner.DEFAULT_PLANNER_TEMPLATE
     request_text = planner.build_request(template, brief=brief, count=wanted, ratios=ratios)
     if avoid_looks:
         request_text += _AVOID_LOOKS_HINT
@@ -88,8 +93,12 @@ async def plan_batch(
     except ValueError as exc:
         log.warning("[aiimg] 批量规划没有可用结果: %s", exc)
         return [], str(exc)
-    log.info("[aiimg] 批量规划 %s", planner.describe(items))
-    return [{"prompt": item.prompt, "output": item.aspect_ratio} for item in items], ""
+    return [
+        {"prompt": item.prompt, "output": item.aspect_ratio}
+        if item.aspect_ratio
+        else {"prompt": item.prompt}
+        for item in items
+    ], ""
 
 
 _MEDIA_INTENT_WORDS: tuple[str, ...] = (

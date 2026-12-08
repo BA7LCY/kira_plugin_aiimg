@@ -417,11 +417,48 @@ async def test_batch_planner_expands_one_line_into_varied_prompts(plugin_module,
         "赛博朋克少女，雨中背影，广角远景",
         "赛博朋克少女，天台俯拍，硬光",
     ]
-    # 第三行重复了 3:4，因此规划改用尚未使用的画幅比例。
+    # 没要求不同画幅：画幅交给单张同一条默认链，规划不下发 output。
+    assert all("output" not in item for item in items)
+    request = llm.requests[0].messages[0]["content"]
+    assert "雨夜的赛博朋克少女" in request
+    assert "不要写画幅、比例或尺寸" in request
+
+
+async def test_batch_planner_spreads_frames_only_when_the_user_asks(plugin_module, tmp_path):
+    reply = json.dumps(
+        {
+            "prompts": [
+                {"prompt": "赛博朋克少女，霓虹街道", "aspect_ratio": "3:4"},
+                {"prompt": "赛博朋克少女，雨中背影", "aspect_ratio": "16:9"},
+                {"prompt": "赛博朋克少女，天台俯拍", "aspect_ratio": "3:4"},
+            ]
+        },
+        ensure_ascii=False,
+    )
+    llm = _FakeLLM(reply)
+    plugin = plugin_module.AIImagePlugin(_Ctx(tmp_path, fast_llm=llm), _config())
+
+    items, problem = await plugin._plan_batch(
+        "雨夜的赛博朋克少女，不同画幅", 3, vary_ratios=True
+    )
+
+    assert problem == ""
     assert items[0]["output"] == "3:4"
     assert items[1]["output"] == "16:9"
+    # 第三行重复了 3:4，因此规划改用尚未使用的画幅比例。
     assert items[2]["output"] not in ("", "3:4", "16:9")
-    assert "雨夜的赛博朋克少女" in llm.requests[0].messages[0]["content"]
+
+
+def test_ratio_variety_is_only_recognised_when_the_user_asks(plugin_module):
+    asked = "十张不同画幅"
+    asked_too = "各种比例都来一张"
+    plain = "来十张自拍"
+    square = "画一只橘猫，正方形"
+
+    assert plugin_module.AIImagePlugin._ratio_variety_requested(asked) is True
+    assert plugin_module.AIImagePlugin._ratio_variety_requested(asked_too) is True
+    assert plugin_module.AIImagePlugin._ratio_variety_requested(plain) is False
+    assert plugin_module.AIImagePlugin._ratio_variety_requested(square) is False
 
 
 def test_batch_prompts_keep_per_image_output_specs(plugin_module):
@@ -480,7 +517,9 @@ async def test_batch_planner_caps_the_count_to_the_batch_limit(plugin_module, tm
     assert "拆成 2 条" in llm.requests[0].messages[0]["content"]
 
 
-async def test_batch_planner_uses_the_builtin_template_and_ratio_pool(plugin_module, tmp_path):
+async def test_batch_planner_uses_the_builtin_template_and_leaves_the_frame_alone(
+    plugin_module, tmp_path
+):
     reply = json.dumps({"prompts": [{"prompt": "一张", "aspect_ratio": "9:16"}]}, ensure_ascii=False)
     config = _config()
     config["section_queue"]["planner_prompt"] = "这条设置已经删除，不该再被读取。"
@@ -493,10 +532,11 @@ async def test_batch_planner_uses_the_builtin_template_and_ratio_pool(plugin_mod
     assert problem == ""
     request = llm.requests[0].messages[0]["content"]
     assert "拆成 2 条" in request
-    assert "1:1、3:4、4:3、16:9、9:16" in request
     assert "这条设置已经删除" not in request
     assert "需求：夜市" in request
-    assert items[0]["output"] == "9:16"
+    # 默认不再要求画幅，模型自报的 9:16 也不会被采纳。
+    assert "至少用两种不同画幅" not in request
+    assert items[0].get("output") is None
 
 
 async def test_initialize_and_terminate(plugin_module, tmp_path):
@@ -2131,7 +2171,7 @@ async def test_selfie_count_without_a_picture_plans_from_the_default_prompt(plug
     asked: list[tuple[str, int]] = []
     captured = []
 
-    async def fake_plan(brief: str, count: int):
+    async def fake_plan(brief: str, count: int, **kwargs):
         asked.append((brief, count))
         return [{"prompt": f"自拍第 {index + 1} 张"} for index in range(count or 4)], ""
 
@@ -3466,6 +3506,8 @@ async def test_batch_items_show_progress(plugin_module, tmp_path):
         assert [item["state"] for item in payload["items"]] == ["done", "failed"]
         assert payload["items"][0]["image_ref"] == "img-abc123"
         assert "error_kind" in payload["items"][1]
+        # 失败原文也要下发，任务页展开每张明细时才看得到为什么失败。
+        assert payload["items"][1]["error"] == "上游超时"
     finally:
         await plugin.terminate()
 

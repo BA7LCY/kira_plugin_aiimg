@@ -76,7 +76,8 @@ async def test_batch_keeps_the_plain_template_without_the_flag():
 
 
 @pytest.mark.asyncio
-async def test_batch_uses_builtin_template_and_real_ratio_spreading():
+async def test_batch_leaves_the_frame_to_the_single_image_defaults():
+    """没要求画幅时，批量与单张走同一条默认画幅链，规划不许自己定。"""
     llm = _TextLLM(json.dumps({"prompts": [
         {"prompt": "猫，正面近景", "aspect_ratio": "3:4"},
         {"prompt": "猫，雨中背影", "aspect_ratio": "16:9"},
@@ -87,6 +88,25 @@ async def test_batch_uses_builtin_template_and_real_ratio_spreading():
 
     assert problem == ""
     assert [item["prompt"] for item in items] == ["猫，正面近景", "猫，雨中背影", "猫，天台俯拍"]
+    assert all("output" not in item for item in items)
+    request = llm.calls[0][0]["content"]
+    assert "不要写画幅、比例或尺寸" in request
+    assert "至少用两种不同画幅" not in request
+    assert "1:1、3:4、4:3、16:9、9:16" not in request
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_batch_spreads_frames_only_when_the_user_asked_for_variety():
+    llm = _TextLLM(json.dumps({"prompts": [
+        {"prompt": "猫，正面近景", "aspect_ratio": "3:4"},
+        {"prompt": "猫，雨中背影", "aspect_ratio": "16:9"},
+        {"prompt": "猫，天台俯拍", "aspect_ratio": "3:4"},
+    ]}, ensure_ascii=False))
+
+    items, problem = await plan_batch("雨夜的猫，不同画幅", 3, llm=llm, vary_ratios=True)
+
+    assert problem == ""
     assert items[0]["output"] == "3:4"
     assert items[1]["output"] == "16:9"
     assert items[2]["output"] not in ("", "3:4", "16:9")
@@ -102,7 +122,7 @@ async def test_batch_uses_real_parser_for_duplicates_and_missing_ratios():
         {"prompt": "狗", "aspect_ratio": "unsupported"},
     ]}, ensure_ascii=False))
 
-    items, problem = await plan_batch("动物", 4, llm=llm)
+    items, problem = await plan_batch("动物", 4, llm=llm, vary_ratios=True)
 
     assert problem == ""
     assert [item["prompt"] for item in items] == ["猫", "狗"]
@@ -227,7 +247,8 @@ async def test_batch_accepts_a_narrow_logger_without_a_runtime_object():
     items, problem = await plan_batch("猫", 1, llm=_TextLLM(_reply(1)), logger=Log())
 
     assert problem == "" and len(items) == 1
-    assert records == [("info", "[aiimg] 批量规划 %s", ("1 条（1:1）",))]
+    # 批量规划不再刷日志；这部分信息去任务页看。
+    assert records == []
 
 
 @pytest.mark.parametrize(

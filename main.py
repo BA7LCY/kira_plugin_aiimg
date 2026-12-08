@@ -148,6 +148,16 @@ BATCH_BASE_FEATURE = {
     "edit_image_batch": "edit_image",
     "generate_selfie_batch": "generate_selfie",
 }
+# 批量失败汇总里把内部错误分类翻成人话。
+_ERROR_CLASS_TEXT = {
+    "non_retryable": "接口报错",
+    "retryable": "接口异常",
+    "rate_limited": "限流",
+    "safety": "安全拦截",
+    "format": "格式不符",
+    "cooling": "冷却跳过",
+}
+
 # 逐张规划后，这些槽位属于这一张自己的参考图；子项没给就清掉父任务那套。
 _BATCH_REFERENCE_KEYS = (
     "input_image", "base_index", "reference_images", "reference_roles",
@@ -2639,7 +2649,9 @@ class AIImagePlugin(BasePlugin):
                     return self._image_preflight_denied(kind, "多张出图需要说明画面内容")
                 # 上限在规划前就生效：不要让快速模型先拆出几百条再截断。
                 planned, problem = await self._plan_batch(
-                    idea, min(wanted, batch_limit) if wanted > 1 else wanted
+                    idea,
+                    min(wanted, batch_limit) if wanted > 1 else wanted,
+                    vary_ratios=self._ratio_variety_requested(idea),
                 )
                 if problem:
                     return self._image_preflight_denied(kind, problem)
@@ -3006,14 +3018,16 @@ class AIImagePlugin(BasePlugin):
             idea = str(brief or "").strip()
             if idea:
                 planned, problem = await self._plan_batch(
-                    idea, wanted_cap, avoid_looks=avoid_looks
+                    idea, wanted_cap, avoid_looks=avoid_looks,
+                    vary_ratios=self._ratio_variety_requested(idea),
                 )
                 if problem:
                     return problem
                 prompts = planned
             elif int(count or 0) > 1 and str(prompt or "").strip():
                 planned, problem = await self._plan_batch(
-                    str(prompt).strip(), wanted_cap, avoid_looks=avoid_looks
+                    str(prompt).strip(), wanted_cap, avoid_looks=avoid_looks,
+                    vary_ratios=self._ratio_variety_requested(str(prompt)),
                 )
                 if problem:
                     return problem
@@ -3131,8 +3145,26 @@ class AIImagePlugin(BasePlugin):
         """归一化批次条目；模型把 prompts 写成一段文字时按行当多个画面。"""
         return generation_planning_mod.batch_prompts(items)
 
+    # 只有用户明确要「不同画幅 / 各种比例」时，批量才铺开画幅；
+    # 否则十张和单张一样走同一条默认画幅链（链路 > 服务商 > 设置）。
+    _RATIO_VARIETY_CUES = (
+        "不同画幅", "不同比例", "不一样的比例", "各种比例", "各种画幅",
+        "比例不同", "画幅不同", "随机画幅", "画幅随机", "比例随机",
+        "横竖都有", "横竖都来", "既有横也有竖", "方形和竖图",
+    )
+
+    @classmethod
+    def _ratio_variety_requested(cls, text: str) -> bool:
+        body = str(text or "")
+        return any(cue in body for cue in cls._RATIO_VARIETY_CUES)
+
     async def _plan_batch(
-        self, brief: str, count: int, *, avoid_looks: bool = False
+        self,
+        brief: str,
+        count: int,
+        *,
+        avoid_looks: bool = False,
+        vary_ratios: bool = False,
     ) -> tuple[list[dict[str, str]], str]:
         """只接当前快模型与配置；数量规划和提示词解析由纯业务模块负责。"""
         def get_client():
@@ -3155,6 +3187,7 @@ class AIImagePlugin(BasePlugin):
             batch_max_count=self._int_setting("section_queue", "batch_max_count", 8, minimum=1),
             logger=logger,
             avoid_looks=avoid_looks,
+            vary_ratios=vary_ratios,
         )
 
     @register.tool(
@@ -4593,6 +4626,8 @@ class AIImagePlugin(BasePlugin):
                 row["image_ref"] = item["image_ref"]
             if item["error"]:
                 row["error_kind"] = self._error_kind(item["error"])
+                # 任务页展开每张明细时要看原文，不能只给类别。
+                row["error"] = item["error"]
             rows.append(row)
         return rows
 
@@ -4955,6 +4990,53 @@ class AIImagePlugin(BasePlugin):
             record, kind="edit", images=[path for path, _role in pairs], execution=execution
         )
 
+    def _batch_parent_id(self, record: TaskRecord) -> str:
+        """批量子项的父任务号；普通任务返回空串。"""
+        return str(record.extra.get("_gallery_parent_task_id") or "")
+
+    def _note_batch_failure(
+        self, record: TaskRecord, provider_id: str, kind: str
+    ) -> None:
+        """批量子项失败先攒着，整批结束只打一行汇总。"""
+        parent = self._batch_parent_id(record)
+        if not parent:
+            return
+        sinks = getattr(self, "_batch_failures", None)
+        if sinks is None:
+            sinks = {}
+            self._batch_failures = sinks
+        bucket = sinks.setdefault(parent, {})
+        entry = bucket.setdefault(provider_id, {"count": 0, "kinds": {}})
+        entry["count"] += 1
+        entry["kinds"][kind] = entry["kinds"].get(kind, 0) + 1
+
+    def _flush_batch_failures(self, record: TaskRecord) -> None:
+        """整批结束的一行汇总：成功几张、失败几张、失败落在哪家。"""
+        sinks = getattr(self, "_batch_failures", None)
+        bucket = (sinks or {}).pop(record.task_id, None)
+        if not bucket:
+            return
+        try:
+            items = self._store.list_items(record.task_id) if self._store is not None else []
+        except Exception:
+            items = []
+        done = sum(1 for item in items if item.get("state") == "done")
+        failed = sum(1 for item in items if item.get("state") == "failed")
+        parts = []
+        for provider_id, entry in sorted(bucket.items(), key=lambda pair: -pair[1]["count"]):
+            kinds = "、".join(
+                f"{_ERROR_CLASS_TEXT.get(name, name)} {count} 次"
+                for name, count in sorted(entry["kinds"].items(), key=lambda pair: -pair[1])
+            )
+            parts.append(f"{provider_id} {entry['count']} 张（{kinds}）")
+        logger.warning(
+            "[aiimg] 任务 %s 批量汇总：成功 %d 张，失败 %d 张，失败分布：%s",
+            record.task_id,
+            done,
+            failed,
+            "；".join(parts),
+        )
+
     async def _run_batch(self, record: TaskRecord) -> dict:
         execution = self._execution_token(record)
         self._assert_execution(execution)
@@ -5102,6 +5184,7 @@ class AIImagePlugin(BasePlugin):
                 if not child.done():
                     child.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            self._flush_batch_failures(record)
         self._assert_execution(execution)
         items = [
             {**item, **details.get(item["index"], {})}
@@ -5620,27 +5703,33 @@ class AIImagePlugin(BasePlugin):
         last_error = ""
         last_exc: Exception | None = None
         upcoming = [item["provider"] for item in chain_items]
-        logger.debug(
-            "[aiimg] 任务 %s 开始出图：类型=%s，提示词=%s，尺寸=%s，服务商顺序=%s，输入图 %d 张",
-            record.task_id,
-            kind or "-",
-            clip(record.prompt, 60) or "-",
-            record.size or "-",
-            " → ".join(upcoming) or "-",
-            len(images or []),
-        )
+        # 批量子项逐张跑，逐张日志会把一整单刷成几十行；整批结束只打一行汇总。
+        batch_parent = self._batch_parent_id(record)
+        if not batch_parent:
+            logger.debug(
+                "[aiimg] 任务 %s 开始出图：类型=%s，提示词=%s，尺寸=%s，服务商顺序=%s，输入图 %d 张",
+                record.task_id,
+                kind or "-",
+                clip(record.prompt, 60) or "-",
+                record.size or "-",
+                " → ".join(upcoming) or "-",
+                len(images or []),
+            )
         for index, item in enumerate(chain_items):
             self._assert_execution(execution)
             provider_id = item["provider"]
             if self._skip_cooling(provider_id, upcoming[index + 1 :]):
                 cooling = int(self._stats.cooling_seconds(provider_id) + 0.5)
                 last_error = f"{provider_id} 冷却中，{cooling} 秒后重试"
-                logger.warning(
-                    "[aiimg] 任务 %s 跳过服务商 %s：冷却中，还需 %d 秒",
-                    record.task_id,
-                    provider_id,
-                    cooling,
-                )
+                if batch_parent:
+                    self._note_batch_failure(record, provider_id, "cooling")
+                else:
+                    logger.warning(
+                        "[aiimg] 任务 %s 跳过服务商 %s：冷却中，还需 %d 秒",
+                        record.task_id,
+                        provider_id,
+                        cooling,
+                    )
                 continue
             try:
                 backend = self._registry.get_backend(provider_id)
@@ -5649,7 +5738,7 @@ class AIImagePlugin(BasePlugin):
                 continue
             started = time.monotonic()
             # 首发尝试跟「开始出图」同义；只有换到下一家时才值得单独记一行。
-            if index:
+            if index and not batch_parent:
                 logger.info(
                     "[aiimg] 任务 %s 第 %d/%d 次尝试：服务商 %s%s",
                     record.task_id,
@@ -5712,13 +5801,16 @@ class AIImagePlugin(BasePlugin):
                 # 跳过它不应让连接进入冷却。
                 last_error = str(exc)
                 last_exc = exc
-                logger.warning(
-                    "[aiimg] 任务 %s 服务商 %s 格式不符（%dms）：%s",
-                    record.task_id,
-                    provider_id,
-                    int((time.monotonic() - started) * 1000),
-                    exc,
-                )
+                if batch_parent:
+                    self._note_batch_failure(record, provider_id, "format")
+                else:
+                    logger.warning(
+                        "[aiimg] 任务 %s 服务商 %s 格式不符（%dms）：%s",
+                        record.task_id,
+                        provider_id,
+                        int((time.monotonic() - started) * 1000),
+                        exc,
+                    )
                 continue
             except Exception as exc:
                 last_error = str(exc)
@@ -5727,26 +5819,34 @@ class AIImagePlugin(BasePlugin):
                 if error_class is errors_mod.ErrorClass.SAFETY:
                     # 审核拒绝是内容问题：不记这家服务商的失败、也不进冷却，
                     # 但按用户要求仍换下一家试同一段话，日志留痕即可。
-                    logger.warning(
-                        "[aiimg] 任务 %s 服务商 %s 判定为安全拦截，继续换下一家：%s",
-                        record.task_id,
-                        provider_id,
-                        exc,
-                    )
+                    if batch_parent:
+                        self._note_batch_failure(record, provider_id, "safety")
+                    else:
+                        logger.warning(
+                            "[aiimg] 任务 %s 服务商 %s 判定为安全拦截，继续换下一家：%s",
+                            record.task_id,
+                            provider_id,
+                            exc,
+                        )
                     continue
+                was_cooling = self._stats.cooling_seconds(provider_id) > 0
                 await self._stats.record_failure(
                     provider_id, (time.monotonic() - started) * 1000, last_error
                 )
-                logger.warning(
-                    "[aiimg] 任务 %s 服务商 %s 失败（%dms，%s）：%s",
-                    record.task_id,
-                    provider_id,
-                    int((time.monotonic() - started) * 1000),
-                    error_class.value,
-                    exc,
-                )
+                if batch_parent:
+                    self._note_batch_failure(record, provider_id, error_class.value)
+                else:
+                    logger.warning(
+                        "[aiimg] 任务 %s 服务商 %s 失败（%dms，%s）：%s",
+                        record.task_id,
+                        provider_id,
+                        int((time.monotonic() - started) * 1000),
+                        error_class.value,
+                        exc,
+                    )
                 cooling = self._stats.cooling_seconds(provider_id)
-                if cooling:
+                # 冷却只在真正进入时记一次；冷却期间继续失败不再刷屏。
+                if cooling and not was_cooling:
                     logger.warning(
                         "[aiimg] 服务商 %s 进入冷却 %d 秒（连续失败 %d 次）",
                         provider_id,
@@ -5819,14 +5919,15 @@ class AIImagePlugin(BasePlugin):
                         )
                         continue
                 media.append(str(path))
-                logger.debug(
-                    "[aiimg] 任务 %s 第 %d 张已保存：%s（%dB，%s）",
-                    record.task_id,
-                    len(media),
-                    Path(path).name,
-                    len(candidate.data),
-                    provider_id,
-                )
+                if not batch_parent:
+                    logger.debug(
+                        "[aiimg] 任务 %s 第 %d 张已保存：%s（%dB，%s）",
+                        record.task_id,
+                        len(media),
+                        Path(path).name,
+                        len(candidate.data),
+                        provider_id,
+                    )
             record.provider = provider_id
             if model_options is not None:
                 record.extra["model_target_used"] = {"provider": provider_id, "id": model_options["preset_id"], "name": model_options["name"], "requested_model": model_options["model"]}

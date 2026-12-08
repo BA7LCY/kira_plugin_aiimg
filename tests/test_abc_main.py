@@ -71,7 +71,13 @@ async def test_task_list_reads_one_batch_on_worker_and_only_for_requested_page(p
         assert rows[0]["progress"] == "0/1" and rows[1]["progress"] == "1/2"
         assert rows[1]["items"] == [
             {"index": 1, "prompt": "a-1", "state": "done", "image_ref": "img-a"},
-            {"index": 2, "prompt": "a-2", "state": "failed", "error_kind": plugin._error_kind(error)},
+            {
+                "index": 2,
+                "prompt": "a-2",
+                "state": "failed",
+                "error_kind": plugin._error_kind(error),
+                "error": error,
+            },
         ]
         assert queries and all(thread != event_loop_thread for thread, _ in queries)
         child_queries = [sql for _, sql in queries if "FROM task_items" in sql]

@@ -74,3 +74,25 @@ def test_switching_provider_still_leaves_one_info_line(plugin_module, tmp_path, 
     assert any("失败" in line for line in info_lines)
     # 首发不单独记一行：INFO 里出现尝试行只有换家那一次。
     assert sum("次尝试" in line for line in info_lines) == 1
+
+def test_batch_children_stay_silent_until_the_one_summary_line(plugin_module, tmp_path, monkeypatch):
+    """批量子项逐张失败不单独打，整批结束只补一行汇总。"""
+    recorder = _recording(monkeypatch, plugin_module)
+    plugin = _prepare(plugin_module, tmp_path, {"p1": _Backend(fail=True), "p2": _Backend()})
+    plugin._gallery.save_image = AsyncMock(return_value="media/ok.png")
+    parent = "t1"
+    child = _record(["p1", "p2"])
+    child.extra["_gallery_parent_task_id"] = parent
+
+    asyncio.run(plugin._run_image_chain(child, kind="generate"))
+
+    assert recorder.at("info", "warning", "error") == []
+
+    plugin._flush_batch_failures(_record(["p1"]))
+
+    lines = recorder.at("warning")
+    assert len(lines) == 1
+    assert "批量汇总" in lines[0]
+    assert "p1 1 张" in lines[0]
+    assert "接口异常" in lines[0]
+
