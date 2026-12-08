@@ -436,3 +436,108 @@ async def test_installing_the_plugin_takes_over_every_same_named_tool(plugin_mod
     await plugin._inject_task_notification(event, req)
     await plugin._prepare_chat_tools(event, req)
     assert set(_schemas(req)) == set()
+
+
+class _ProgressStore:
+    """只回答进度钩子真正会用的三个查询。"""
+
+    def __init__(self, active=(), last=None, items=None):
+        self.active = list(active)
+        self.last = last
+        self.items = items or {}
+
+    def list_active_for_session(self, sid):
+        return [record for record in self.active if record.sid == sid]
+
+    def last_for_session(self, sid):
+        return self.last if self.last is not None and self.last.sid == sid else None
+
+    def list_items_for_tasks(self, task_ids):
+        return {str(task_id): list(self.items.get(str(task_id)) or []) for task_id in task_ids}
+
+
+def _task(**kwargs):
+    fields = {
+        "task_id": "t1",
+        "kind": "generate_selfie_batch",
+        "status": "running",
+        "sid": "s1",
+        "result": "",
+        "error": "",
+        "delivery_state": "",
+    }
+    fields.update(kwargs)
+    return SimpleNamespace(**fields)
+
+
+def _progress_hint(req):
+    for prompt in req.system_prompt:
+        if getattr(prompt, "name", "") == "aiimg_progress":
+            return prompt.content
+    return ""
+
+
+def test_progress_cues_cover_real_status_questions(plugin_module):
+    """「好了吗 / 出了几张」要命中，普通出图原话不能命中，否则每轮都多一句话。"""
+    for text in ("好了吗", "出了几张了", "还要多久", "进度怎么样", "图呢"):
+        assert plugin_module.tool_exposure.wants_task_progress(text), text
+    for text in ("画一只橘猫，蓝色背景", "来十张自拍", "用安卓画一只猫", "把上一张改成冬天"):
+        assert not plugin_module.tool_exposure.wants_task_progress(text), text
+
+
+async def test_progress_question_reports_running_batch_counts(plugin_module, tmp_path):
+    """问进度时给的是子项真实计数，并明确说别去翻框架的后台任务和文件目录。"""
+    plugin = _plugin(plugin_module, tmp_path)
+    items = [{"index": index, "state": "done"} for index in range(3)]
+    items.append({"index": 3, "state": "running"})
+    plugin._store = _ProgressStore(
+        active=[_task(task_id="0e581648d54349b8")],
+        items={"0e581648d54349b8": items},
+    )
+    req = _request([])
+    await plugin._inject_task_progress(_message_event(plugin_module, text="好了吗"), req)
+    hint = _progress_hint(req)
+    assert "本会话还有 1 个任务在跑" in hint
+    assert "自拍批量 0e581648d543" in hint and "已出 3/4" in hint
+    assert "manage_background_exec" in hint and "list_files" in hint
+
+
+async def test_progress_question_falls_back_to_the_last_task(plugin_module, tmp_path):
+    """没有在途任务时回最近一条结果，避免模型猜「应该已经出图了，你翻翻消息」。"""
+    plugin = _plugin(plugin_module, tmp_path)
+    last = _task(
+        task_id="abc123def456",
+        kind="generate_image_batch",
+        status="partial",
+        result=json.dumps({"media": ["a.png", "b.png"], "partial_errors": ["2: 超时"]}),
+        delivery_state="sent",
+    )
+    plugin._store = _ProgressStore(last=last)
+    req = _request([])
+    await plugin._inject_task_progress(_message_event(plugin_module, text="好了吗"), req)
+    hint = _progress_hint(req)
+    assert "本会话最近一条任务" in hint and "部分完成" in hint
+    assert "出了 2 张" in hint and "1 张失败" in hint
+    assert "已经发到这个会话" in hint
+    assert "翻消息" in hint
+
+
+async def test_progress_hint_stays_out_of_unrelated_turns(plugin_module, tmp_path):
+    """普通出图轮、别的会话的任务、完成通知轮都不注入进度。"""
+    plugin = _plugin(plugin_module, tmp_path)
+    plugin._store = _ProgressStore(active=[_task()])
+    req = _request([])
+    await plugin._inject_task_progress(_message_event(plugin_module, text="画一只橘猫，蓝色背景"), req)
+    assert _progress_hint(req) == ""
+
+    plugin._store = _ProgressStore(active=[_task(sid="s2")])
+    req = _request([])
+    await plugin._inject_task_progress(_message_event(plugin_module, text="好了吗"), req)
+    assert _progress_hint(req) == ""
+
+    plugin._store = _ProgressStore(active=[_task()])
+    event = _message_event(plugin_module, text="好了吗")
+    event.messages[-1].extra = {"_aiimg_task": "t1", "_aiimg_facts": {"task_id": "t1", "status": "succeeded"}}
+    req = _request([])
+    await plugin._inject_task_progress(event, req)
+    assert _progress_hint(req) == ""

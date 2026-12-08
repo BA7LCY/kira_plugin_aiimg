@@ -722,6 +722,25 @@ class TaskStore:
         ).fetchall()
         return [TaskRecord.from_row(row) for row in rows]
 
+    @_serialized
+    def list_active_for_session(self, sid: str) -> list[TaskRecord]:
+        """只取本会话还没结束的任务：进度问句不该看到别人的单子。"""
+        rows = self._db.execute(
+            "SELECT * FROM tasks WHERE sid = ? AND status IN ('queued', 'running') "
+            "ORDER BY created_at ASC",
+            (str(sid),),
+        ).fetchall()
+        return [TaskRecord.from_row(row) for row in rows]
+
+    @_serialized
+    def last_for_session(self, sid: str) -> TaskRecord | None:
+        """本会话最近一条任务：没有在途任务时用它回答「好了吗」。"""
+        row = self._db.execute(
+            "SELECT * FROM tasks WHERE sid = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (str(sid),),
+        ).fetchone()
+        return TaskRecord.from_row(row) if row is not None else None
+
     @staticmethod
     def _execution_fence(
         expected_owner: str | None, expected_attempts: int | None

@@ -32,6 +32,13 @@ _PEOPLE_CUES = re.compile(
     r"|人物库|人物参考|出镜|入镜|独照",
     re.IGNORECASE,
 )
+# 进度问句：只决定要不要把在途任务的真实进度说出来，不影响任何工具的可见性。
+_PROGRESS_CUES = re.compile(
+    r"好了吗|好了没|好没好|出好了|出了吗|出来了吗|出了没|还没好|没好|在跑吗|还在跑|"
+    r"跑完了吗|跑完没|进度|第几张|几张了|出了几张|剩(?:下|余)几张|还要多久|多久能好|"
+    r"要多久|完成了吗|完了吗|收到了吗|收到没|没收到|图呢|我的图呢|卡住了吗|是不是卡了",
+    re.IGNORECASE,
+)
 _ASK_CUES = re.compile(r"有哪些|有什么|有啥|都有啥|都有什么|能用哪些|列(?:出|一下|一列)|列表|清单|查(?:看|询|找)|给我看看(?:都)?有|目录|支持哪些")
 _MODEL_QUERY = re.compile(r"模型|别名")
 _STUDIO_QUERY = re.compile(r"摄影棚|素材|衣柜|(?:场景|姿势|服装|穿搭)库")
@@ -82,6 +89,11 @@ def wants_preset_list(text: str) -> bool:
 def needs_people_names(text: str) -> bool:
     """提到合影、同框或人物库时，值得把库里有哪些人告诉模型。"""
     return bool(_PEOPLE_CUES.search(str(text or "")))
+
+
+def wants_task_progress(text: str) -> bool:
+    """问「好了吗 / 出了几张 / 还要多久」时，值得把真实进度或最近一条结果说出来。"""
+    return bool(_PROGRESS_CUES.search(str(text or "")))
 
 
 def mentioned_names(text: str, names: Iterable[str]) -> tuple[str, ...]:
