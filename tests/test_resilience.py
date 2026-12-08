@@ -15,6 +15,7 @@ def _png():
 
 import pytest
 
+from core.delivery import DeliveryResult
 from core.http import backoff_delay, retry_after_seconds
 from core.provider_stats import ProviderStats
 from core.providers.base import ImageResult
@@ -405,6 +406,47 @@ def test_video_notification_matches_framework_constructor(plugin_module, tmp_pat
     asyncio.run(plugin._on_task_finished(record))
     assert len(sent) == 1
     assert sent[0].kw["file"] == (payload.get("url") or payload["media"][0])
+
+
+def test_finished_notification_carries_text_only(plugin_module, tmp_path):
+    """图片直接投递，通知轮只交文字事实：图上不上模型那一轮。"""
+    plugin = _prepare(plugin_module, tmp_path, {"p1": _Backend()})
+    plugin._ready = True
+    sent, notifications = [], []
+
+    async def send(sid, chain):
+        sent.extend(chain)
+        return DeliveryResult(True, 1, sent=len(chain), total=len(chain))
+
+    async def publish(record, elements, template, facts, **kwargs):
+        notifications.append((record.task_id, list(elements), dict(facts)))
+        return True
+
+    plugin._safe_send = send
+    plugin._publish_notification = publish
+    record = _record(["p1"])
+    record.status = "succeeded"
+    record.result = json.dumps({"media": ["a.png", "b.png"], "refs": ["img-1", "img-2"], "count": 2})
+    asyncio.run(plugin._on_task_finished(record))
+
+    assert [type(item).__name__ for item in sent] == ["Image", "Image"]
+    assert len(notifications) == 1
+    _, elements, facts = notifications[0]
+    assert [type(item).__name__ for item in elements] == ["Text"]
+    assert facts["count"] == "2" and facts["status"] == "succeeded"
+    # 提示词和尺寸不再进通知轮：模型看不到图，给了提示词只会照着描绘一遍。
+    assert "prompt" not in facts and "final_prompt" not in facts
+    assert "size" not in facts and "model" not in facts
+    assert facts.get("sent_count") == "2"
+
+
+def test_delivery_hint_forbids_describing_the_picture(plugin_module):
+    """通知轮看不到图，提示里必须明确禁止描述画面。"""
+    hint = plugin_module._delivery_hint(
+        {"status": "succeeded", "count": "10", "sent_count": "10"}
+    )
+    assert "不要描述画面" in hint
+    assert "不要调用任何工具" in hint
 
 
 class _SafetyBackend(_Backend):
