@@ -204,6 +204,9 @@ _ACK_QUEUED = "已经排上队了，出图后会直接通知你；这条请求�
 _ACK_REUSED = "同一条请求已经有一个任务在处理，出图后会直接通知你；这次没有新建任务，不要再提交。"
 # 拒绝时统一的下一步：模型照着做就不会重复提交，也不会改用别的插件。
 _DENIED_NEXT_STEP = "把原因直接说给用户；这次没有创建任务，不要重复提交相同请求，也不要改用其他插件的生图或视频工具。"
+# 工具结果是给模型看的，模型常照着字段名念给用户；统一要求它说人话。
+# 放在工具返回里而不是 system 里：工具返回在会话尾部，不会破坏上游前缀缓存。
+_SPEAK_NATURALLY = "回用户时用你自己的话说，别把字段名或这段 JSON 念出来。"
 # 内部用的短原因码换成用户能看懂的话，模型转述时不用自己猜。
 _REASON_TEXT = {
     "白名单": "当前账号不在白名单里，不能用这个功能。",
@@ -212,6 +215,14 @@ _REASON_TEXT = {
     "没有可以重试的任务": "这个会话里还没有能重试的任务。",
     "内部错误": "插件内部出错了，这次请求没有完成。",
 }
+
+
+def _with_speak(step: str) -> str:
+    """给「下一步」补一句用自己的话转述，避免模型把结构体原样念给用户。"""
+    step = (step or "").strip()
+    return f"{step}{_SPEAK_NATURALLY}" if step else _SPEAK_NATURALLY
+
+
 _THUMB_CACHE = "private, max-age=604800, no-transform"
 _PREVIEW_CACHE = "private, max-age=86400, no-transform"
 _ORIGINAL_CACHE = "no-store"
@@ -790,7 +801,7 @@ class AIImagePlugin(BasePlugin):
                 "action": action,
                 "reason": _REASON_TEXT.get(reason, reason),
                 "task_created": False,
-                "next_step": next_step or _DENIED_NEXT_STEP,
+                "next_step": _with_speak(next_step or _DENIED_NEXT_STEP),
             },
             ensure_ascii=False, separators=(",", ":"),
         )
@@ -822,7 +833,7 @@ class AIImagePlugin(BasePlugin):
         return json.dumps(
             {
                 "status": "error", "action": action, "reason": reason,
-                "next_step": next_step, "ok": False, "error": reason,
+                "next_step": _with_speak(next_step), "ok": False, "error": reason,
             },
             ensure_ascii=False, separators=(",", ":"),
         )
@@ -833,7 +844,7 @@ class AIImagePlugin(BasePlugin):
         result.update(payload)
         result["ok"] = True
         if next_step:
-            result["next_step"] = next_step
+            result["next_step"] = _with_speak(next_step)
         return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
     def _flag(self, section: str, key: str, default: bool = True) -> bool:
@@ -1687,12 +1698,12 @@ class AIImagePlugin(BasePlugin):
                  "task_created": False, "task_id": task_id,
                  "state": record.status if record is not None else "missing",
                  "reason": "最近相同输入的任务已结束或不可读取；这次没有重新生成，请先查看原任务",
-                 "next_step": "不要重新提交这条；先把原任务的结果或失败原因告诉用户。"},
+                 "next_step": _with_speak("不要重新提交这条；先把原任务的结果或失败原因告诉用户。")},
                 ensure_ascii=False, separators=(",", ":"),
             )
         payload = json.loads(self._ack_text(record, message, event))
         payload["state"] = "reused"
-        payload["next_step"] = _ACK_REUSED
+        payload["next_step"] = _with_speak(_ACK_REUSED)
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     def _retry_source(self, event: Any, *, video: bool = False) -> TaskRecord | None:
@@ -2035,7 +2046,7 @@ class AIImagePlugin(BasePlugin):
             "kind": record.kind,
             "state": record.status,
             "delivery": "auto",
-            "next_step": _ACK_QUEUED,
+            "next_step": _with_speak(_ACK_QUEUED),
         }
         if record.size:
             payload["size"] = record.size
@@ -6476,7 +6487,7 @@ class AIImagePlugin(BasePlugin):
             logger.debug("[aiimg] 读取任务进度失败：%s", exc)
             return
         if line:
-            self._set_tool_hint(req, "aiimg_progress", line)
+            self._set_user_hint(req, "aiimg_progress", line)
 
     @staticmethod
     def _task_label(record: Any) -> str:
@@ -6563,9 +6574,7 @@ class AIImagePlugin(BasePlugin):
         if not hint:
             return
         try:
-            req.user_prompt.append(
-                Prompt(hint, name="aiimg_media_hint", source="aiimg", persist=False)
-            )
+            self._set_user_hint(req, "aiimg_media_hint", hint)
         except Exception as exc:
             logger.debug("[aiimg] 注入图片提示失败：%s", exc)
 
@@ -6646,6 +6655,21 @@ class AIImagePlugin(BasePlugin):
             hints.append("用户点名的名字不在上面这份名单里时，直接说没有这个模型，不要改用其他插件的生图或视频工具。")
         if hints:
             self._set_tool_hint(req, "aiimg_models", "\n".join(hints))
+
+    @staticmethod
+    def _set_user_hint(req: LLMRequest, name: str, content: str) -> None:
+        """写进最新用户消息的尾部。
+
+        每轮都会变的内容（进度、图片张数）如果放进 system_prompt，上游前缀缓存
+        从 system 之后整段失效，等于把整段历史按未命中重新计价。
+        """
+        for prompt in req.user_prompt:
+            if getattr(prompt, "name", "") == name:
+                prompt.content = content
+                return
+        req.user_prompt.append(
+            Prompt(content, name=name, source="aiimg", persist=False)
+        )
 
     @staticmethod
     def _set_tool_hint(req: LLMRequest, name: str, content: str) -> None:
