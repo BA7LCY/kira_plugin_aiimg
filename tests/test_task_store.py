@@ -536,3 +536,17 @@ def test_interrupted_is_labelled_and_uses_the_default_reason(tmp_path):
     store.close()
 
 
+def test_session_scoped_queries_only_see_this_session(tmp_path):
+    """进度问句只看本会话：在途任务按 sid 过滤，最近一条也按 sid 取。"""
+    store = _store(tmp_path)
+    mine = store.create(kind="generate_image", sid="s1", user_id="u1")
+    other = store.create(kind="generate_image", sid="s2", user_id="u2")
+    assert [record.task_id for record in store.list_active_for_session("s1")] == [mine.task_id]
+    assert store.last_for_session("s2").task_id == other.task_id
+    store.set_result(mine.task_id, '{"media": ["a.png"]}')
+    assert store.list_active_for_session("s1") == []
+    assert store.last_for_session("s1").task_id == mine.task_id
+    assert store.last_for_session("nobody") is None
+    store.close()
+
+

@@ -148,6 +148,23 @@ BATCH_BASE_FEATURE = {
     "edit_image_batch": "edit_image",
     "generate_selfie_batch": "generate_selfie",
 }
+# 进度问句里把内部任务种类翻成人话；只用于说明，不参与路由。
+_KIND_TEXT = {
+    "generate_image": "文生图",
+    "generate_image_batch": "文生图批量",
+    "edit_image": "改图",
+    "edit_image_batch": "改图批量",
+    "generate_selfie": "自拍",
+    "generate_selfie_batch": "自拍批量",
+    "generate_video": "视频",
+}
+# 投递状态也翻成一句能直接说给用户听的话。
+_DELIVERY_TEXT = {
+    "sent": "已经发到这个会话",
+    "partial": "只送到一部分",
+    "failed": "没有发出去",
+    "unknown": "不确定有没有发出去",
+}
 # 批量失败汇总里把内部错误分类翻成人话。
 _ERROR_CLASS_TEXT = {
     "non_retryable": "接口报错",
@@ -6432,6 +6449,106 @@ class AIImagePlugin(BasePlugin):
             req.tool_set.tools = []
         # 宿主只在构造请求时拍一次工具快照，移除后必须同步，否则模型仍会调用已移除的工具。
         kira_runtime.sync_request_tools(req)
+
+    @on.llm_request()
+    async def _inject_task_progress(self, event, req: LLMRequest, *_):
+        """用户问进度时，把在途任务的真实进度或最近一条结果直接交给模型。
+
+        不注入的话，模型手里没有任何查插件任务的接口，只能用框架自带的
+        manage_background_exec 或 list_files 瞎猜，最后让用户自己翻消息。
+        """
+        if not self._ready or _notification_extra(event):
+            return
+        if not tool_exposure.wants_task_progress(kira_runtime.current_user_text(event)):
+            return
+        sid = str(getattr(event, "sid", "") or "")
+        store = self._store
+        if not sid or store is None:
+            return
+        try:
+            active = store.list_active_for_session(sid)
+            line = (
+                self._active_progress_text(active)
+                if active
+                else self._last_task_text(store.last_for_session(sid))
+            )
+        except Exception as exc:
+            logger.debug("[aiimg] 读取任务进度失败：%s", exc)
+            return
+        if line:
+            self._set_tool_hint(req, "aiimg_progress", line)
+
+    @staticmethod
+    def _task_label(record: Any) -> str:
+        kind = str(getattr(record, "kind", "") or "")
+        label = _KIND_TEXT.get(kind, kind or "任务")
+        task_id = str(getattr(record, "task_id", "") or "")
+        return f"{label} {task_id[:12]}"
+
+    def _active_progress_text(self, records: list[Any]) -> str:
+        """在途任务逐条给一句进度；批量按子项数出「已出 N/M」。"""
+        batch_ids = [str(record.task_id) for record in records if record.kind in BATCH_KINDS]
+        items_map: dict[str, list[dict]] = {}
+        if batch_ids:
+            items_map = self._store.list_items_for_tasks(batch_ids)
+        parts: list[str] = []
+        for record in records[:3]:
+            if record.kind in BATCH_KINDS:
+                items = items_map.get(str(record.task_id)) or []
+                total = len(items)
+                done = sum(1 for item in items if item["state"] == "done")
+                failed = sum(1 for item in items if item["state"] == "failed")
+                if total:
+                    detail = f"已出 {done}/{total}"
+                    if failed:
+                        detail += f"，失败 {failed}"
+                else:
+                    detail = "正在准备"
+            else:
+                detail = "排队中" if str(record.status) == "queued" else "正在生成"
+            parts.append(f"{self._task_label(record)}（{detail}）")
+        if len(records) > 1:
+            head = f"本会话还有 {len(records)} 个任务在跑："
+        else:
+            head = "本会话还有 1 个任务在跑："
+        return (
+            head + "、".join(parts)
+            + "。出完插件会自动发到这个会话，别用 manage_background_exec 或 list_files 去找，"
+            "也不要在别的插件重开一单。"
+        )
+
+    def _last_task_text(self, record: Any) -> str:
+        """没有在途任务时回最近一条结果，避免模型猜「应该已经出图了」。"""
+        if record is None:
+            return ""
+        status = str(getattr(record, "status", "") or "")
+        status_text = {
+            "succeeded": "成功",
+            "partial": "部分完成",
+            "failed": "失败",
+            "cancelled": "已取消",
+            "interrupted": "中断（插件重启时还没做完）",
+        }.get(status, status or "状态未知")
+        detail = f"本会话最近一条任务：{self._task_label(record)}，{status_text}"
+        try:
+            payload = json.loads(getattr(record, "result", "") or "{}")
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        media = payload.get("media") or []
+        errors = payload.get("partial_errors") or []
+        if media and status in ("succeeded", "partial"):
+            detail += f"，出了 {len(media)} 张"
+        if errors:
+            detail += f"，{len(errors)} 张失败"
+        error_text = str(getattr(record, "error", "") or "").strip()
+        if error_text:
+            detail += f"，原因：{error_text[:80]}"
+        delivery = str(getattr(record, "delivery_state", "") or "")
+        if delivery:
+            detail += f"，投递：{_DELIVERY_TEXT.get(delivery, delivery)}"
+        return detail + "。照这条事实回答，不要让用户自己翻消息，也不要重新下单。"
 
     @on.llm_request()
     async def _inject_media_hint(self, event, req: LLMRequest, *_):
