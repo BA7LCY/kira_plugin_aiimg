@@ -273,12 +273,6 @@ async def deliver_chain(
     elements = list(chain)
     size = len(elements)
     route = route_summary(elements)
-    logger.info(
-        "[aiimg] 投递开始：%d 个元素（%s），最多 %d 轮",
-        len(elements),
-        route,
-        total,
-    )
     started = time.monotonic()
     for attempt in range(1, total + 1):
         outcome = await _send_once(sender, sid, chain, timeout_seconds)
@@ -292,10 +286,16 @@ async def deliver_chain(
             )
             return DeliveryResult(True, attempt, sent=size, total=size)
         last_error = outcome.error
-        if outcome.raised:
-            logger.warning("[aiimg] 投递失败（第 %d/%d 轮）：%s", attempt, total, outcome.error)
+        # 同一轮次的重复拒绝只记第一次：三轮三行是纯噪音，后面的交给 DEBUG。
+        if attempt == 1:
+            if outcome.raised:
+                logger.warning("[aiimg] 投递失败（第 %d/%d 轮）：%s", attempt, total, outcome.error)
+            else:
+                logger.warning("[aiimg] 投递被拒绝（第 %d/%d 轮）：%s", attempt, total, outcome.error)
+        elif outcome.raised:
+            logger.debug("[aiimg] 投递失败（第 %d/%d 轮）：%s", attempt, total, outcome.error)
         else:
-            logger.warning("[aiimg] 投递被拒绝（第 %d/%d 轮）：%s", attempt, total, outcome.error)
+            logger.debug("[aiimg] 投递被拒绝（第 %d/%d 轮）：%s", attempt, total, outcome.error)
         if outcome.uncertain:
             # 超时或连接中断：消息可能已经送到，重发会变成两条。
             logger.warning(

@@ -800,7 +800,7 @@ class TaskStore:
             logger.warning("任务 %s 状态改动冲突：状态或执行代次已变化", task_id)
             return False
         if status != previous:
-            logger.info("任务 %s 状态改动：%s → %s", task_id, previous, status)
+            logger.debug("任务 %s 状态改动：%s → %s", task_id, previous, status)
         return True
 
     @_serialized
@@ -1032,7 +1032,7 @@ class TaskStore:
             if fence:
                 self._db.rollback()
             raise
-        logger.info("任务 %s 登记批量子项 %d 张", task_id, len(rows))
+        logger.debug("任务 %s 登记批量子项 %d 张", task_id, len(rows))
         return True
 
     @_serialized

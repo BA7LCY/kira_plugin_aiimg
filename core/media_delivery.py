@@ -80,7 +80,7 @@ async def deliver_media(
         for index, chain in enumerate(chains, 1):
             send_started = False
             is_video = type(chain[0]).__name__ == "Video"
-            log.info(
+            log.debug(
                 "[aiimg] 发送第 %d/%d 条：%s %d 个",
                 index,
                 len(chains),

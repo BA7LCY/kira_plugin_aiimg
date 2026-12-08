@@ -737,10 +737,8 @@ class TaskQueue:
                     worker.cancel()
                 return
             renewals += 1
-            if renewals == 1:
-                logger.info("任务 %s 续租成功：租约延长 %d 秒", task_id, int(self._lease_seconds))
-            else:
-                logger.debug("任务 %s 第 %d 次续租成功", task_id, renewals)
+            # 心跳类信息，只在排查事件循环阻塞时才需要。
+            logger.debug("任务 %s 第 %d 次续租成功，租约延长 %d 秒", task_id, renewals, int(self._lease_seconds))
 
     def _generation_record(self, task_id: str, owner: str, attempts: int) -> TaskRecord | None:
         current = self._store.get(task_id)

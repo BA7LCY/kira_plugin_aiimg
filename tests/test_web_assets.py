@@ -536,6 +536,15 @@ def test_tasks_page_is_a_single_line_list():
     assert "TASK_FILTERS" not in script
     assert ".task-line" in css
     assert ".task-table" not in css
+    # 提示词默认折叠：点开才是全文、被改写时的实际提示词与每张明细。
+    assert "function taskDetail(task)" in script
+    assert "const openTasks = new Set()" in script
+    assert 'class: "task-entry"' in script
+    assert 'class: "task-detail"' in script
+    assert "aria-expanded" in script
+    assert "实际使用的提示词" in script
+    assert "每张明细" in script
+    assert ".task-detail" in css and ".task-caret" in css
 
 
 def test_api_keys_use_the_list_item_editor():

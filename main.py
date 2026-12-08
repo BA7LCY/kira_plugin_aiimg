@@ -1986,8 +1986,7 @@ class AIImagePlugin(BasePlugin):
     def _ack_text(
         self, record: TaskRecord, message: str, event: Any = None, *, note: str = ""
     ) -> str:
-        """只含事实的确认消息；message 仅保留给日志。"""
-        logger.info("[aiimg] 接单回执 %s：%s", record.task_id, message)
+        """只含事实的确认消息；message 只留给调用方，不再写日志。"""
         # 接单话术暂时停用，代码保留。恢复时把下面四行取消注释，并把
         # schema.json 里的 ack_notification_prompt 字段贴回 section_prompts：
         # "ack_notification_prompt": {
@@ -3780,12 +3779,6 @@ class AIImagePlugin(BasePlugin):
         except Exception as exc:
             logger.warning("[aiimg] 任务 %s 登记图片记忆失败：%s", record.task_id, exc)
             return []
-        logger.info(
-            "[aiimg] 任务 %s 已登记 %d 张图片记忆：%s",
-            record.task_id,
-            len(refs),
-            "、".join(refs),
-        )
         return refs
 
     def _spill_image(self, task_id: str, index: int, data: bytes) -> str:
@@ -5627,7 +5620,7 @@ class AIImagePlugin(BasePlugin):
         last_error = ""
         last_exc: Exception | None = None
         upcoming = [item["provider"] for item in chain_items]
-        logger.info(
+        logger.debug(
             "[aiimg] 任务 %s 开始出图：类型=%s，提示词=%s，尺寸=%s，服务商顺序=%s，输入图 %d 张",
             record.task_id,
             kind or "-",
@@ -5655,14 +5648,16 @@ class AIImagePlugin(BasePlugin):
                 last_error = str(exc)
                 continue
             started = time.monotonic()
-            logger.info(
-                "[aiimg] 任务 %s 第 %d/%d 次尝试：服务商 %s%s",
-                record.task_id,
-                index + 1,
-                len(chain_items),
-                provider_id,
-                f"（{kind}）" if kind else "",
-            )
+            # 首发尝试跟「开始出图」同义；只有换到下一家时才值得单独记一行。
+            if index:
+                logger.info(
+                    "[aiimg] 任务 %s 第 %d/%d 次尝试：服务商 %s%s",
+                    record.task_id,
+                    index + 1,
+                    len(chain_items),
+                    provider_id,
+                    f"（{kind}）" if kind else "",
+                )
             try:
                 model_options = self._model_options_from_item(item, record.kind)
                 intent = self._chain_intent(record, item.get("output") or "")
@@ -5782,7 +5777,7 @@ class AIImagePlugin(BasePlugin):
                 if recorded_size:
                     size = recorded_size
                 if actual_size and requested_size and actual_size.lower() != requested_size.lower():
-                    logger.info(
+                    logger.debug(
                         "[aiimg] 任务 %s 实际产图 %s，请求尺寸 %s",
                         record.task_id,
                         actual_size,
@@ -5824,12 +5819,13 @@ class AIImagePlugin(BasePlugin):
                         )
                         continue
                 media.append(str(path))
-                logger.info(
-                    "[aiimg] 任务 %s 第 %d 张已保存：%s（%dB）",
+                logger.debug(
+                    "[aiimg] 任务 %s 第 %d 张已保存：%s（%dB，%s）",
                     record.task_id,
                     len(media),
                     Path(path).name,
                     len(candidate.data),
+                    provider_id,
                 )
             record.provider = provider_id
             if model_options is not None:
@@ -5861,10 +5857,6 @@ class AIImagePlugin(BasePlugin):
                 await self._stats.record_success(provider_id, cost)
             except Exception as exc:
                 logger.warning("[aiimg] 任务 %s 记录服务商成功失败：%s", record.task_id, exc)
-            logger.info(
-                "[aiimg] 任务 %s 服务商 %s 成功，%dms 已保存 %d 张",
-                record.task_id, provider_id, int(cost), len(media),
-            )
             try:
                 self._assert_execution(execution)
                 refs = self._remember_media(
@@ -5997,11 +5989,18 @@ class AIImagePlugin(BasePlugin):
     async def _notify_task_finished(self, record: TaskRecord) -> None:
         if not self._ready:
             return
+        # 记录对象在测试或旧任务里可能没有时间戳，取不到就只报状态。
+        started_at = getattr(record, "started_at", 0) or 0
+        finished_at = getattr(record, "finished_at", 0) or 0
+        elapsed = ""
+        if started_at and finished_at:
+            elapsed = f"，用时 {max(0, int(finished_at - started_at))} 秒"
         logger.info(
-            "[aiimg] 任务 %s 结束：状态=%s 服务商=%s",
+            "[aiimg] 任务 %s 结束：状态=%s，服务商=%s%s",
             record.task_id,
             record.status,
             record.provider or "-",
+            elapsed,
         )
         if record.status == "cancelled":
             facts = {"task_id": record.task_id, "kind": record.kind, "status": "cancelled"}
@@ -6546,7 +6545,7 @@ class AIImagePlugin(BasePlugin):
             merged, text=body, cast=cast
         )
         if trace:
-            logger.info(
+            logger.debug(
                 "[aiimg] 摄影棚素材：%s",
                 "、".join(str(row.get("name") or "") for row in trace),
             )
