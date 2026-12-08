@@ -362,13 +362,17 @@ async def test_service_accepts_a_narrow_log_interface():
         def info(self, message, *args):
             records.append(("info", message, args))
 
+        def debug(self, message, *args):
+            records.append(("debug", message, args))
+
         def warning(self, message, *args):
             records.append(("warning", message, args))
 
     report = await _deliver(_Sender([True]), [Image("a")], logger=Log())
 
     assert report.ok
-    assert records == [("info", "[aiimg] 发送第 %d/%d 条：%s %d 个", (1, 1, "图片", 1))]
+    # 每条发送明细降到 DEBUG：正常流程只在日志里留投递汇总。
+    assert records == [("debug", "[aiimg] 发送第 %d/%d 条：%s %d 个", (1, 1, "图片", 1))]
 
 
 @pytest.mark.asyncio

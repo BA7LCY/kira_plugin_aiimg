@@ -25,7 +25,25 @@ export function createTaskView(ctx) {
     unknown: "off",
     interrupted: "off",
   };
+  const ITEM_LABELS = {
+    done: "已完成",
+    failed: "失败",
+    queued: "排队中",
+    running: "生成中",
+    cancelled: "已取消",
+  };
+  const KIND_LABELS = {
+    generate_image: "文生图",
+    edit_image: "改图",
+    generate_selfie: "自拍",
+    generate_image_batch: "批量文生图",
+    edit_image_batch: "批量改图",
+    generate_selfie_batch: "批量自拍",
+    generate_video: "视频",
+  };
   let tasksSeq = 0;
+  // 轮询会整体重建列表，展开状态必须留在组件里，否则每 5 秒自己合上。
+  const openTasks = new Set();
 
   function renderRecentTasks(box, tasks) {
     box.replaceChildren();
@@ -140,20 +158,122 @@ export function createTaskView(ctx) {
     return cell;
   }
 
+  function metaRow(label, value) {
+    return el(
+      "div",
+      { class: "task-detail-meta-row" },
+      el("span", { class: "task-detail-meta-label" }, label),
+      el("span", { class: "task-detail-meta-value" }, String(value))
+    );
+  }
+
+  function detailText(text, muted) {
+    return el("div", { class: `task-detail-text${muted ? " is-muted" : ""}` }, String(text));
+  }
+
+  // 展开区：完整提示词 + 每一张的实际提示词、状态与失败原因，都是任务记录里已有的字段。
+  function taskDetail(task) {
+    const nodes = [];
+    const meta = el("div", { class: "task-detail-meta" });
+    meta.append(metaRow("任务", task.task_id || "-"));
+    meta.append(metaRow("类型", KIND_LABELS[task.kind] || task.kind || "-"));
+    if (task.provider) meta.append(metaRow("服务商", task.provider));
+    if (task.size) meta.append(metaRow("尺寸", task.size));
+    const duration = taskDurationSeconds(task);
+    if (duration !== null) meta.append(metaRow("用时", formatDuration(duration)));
+    if (task.delivery_state) meta.append(metaRow("投递", deliveryLabel(task.delivery_state)));
+    nodes.push(meta);
+
+    nodes.push(el("div", { class: "task-detail-label" }, "提示词"));
+    nodes.push(detailText(task.prompt || "（无提示词）"));
+    if (task.final_prompt && task.final_prompt !== task.prompt) {
+      nodes.push(el("div", { class: "task-detail-label" }, "实际使用的提示词"));
+      nodes.push(detailText(task.final_prompt));
+    }
+    if (task.error) {
+      nodes.push(el("div", { class: "task-detail-label" }, "错误说明"));
+      nodes.push(detailText(task.error, true));
+    }
+    const items = Array.isArray(task.items) ? task.items : [];
+    if (items.length) {
+      nodes.push(el("div", { class: "task-detail-label" }, `每张明细（${items.length} 张）`));
+      const list = el("div", { class: "task-detail-items" });
+      items.forEach((item, index) => {
+        const box = el("div", { class: "task-detail-item" });
+        const head = el("div", { class: "task-detail-item-head" });
+        head.append(el("span", { class: "task-detail-item-index mono" }, `#${Number(item.index ?? index + 1)}`));
+        head.append(
+          el(
+            "span",
+            { class: `task-detail-item-state is-${item.state || "unknown"}` },
+            ITEM_LABELS[item.state] || item.state || "未知"
+          )
+        );
+        if (item.image_ref) head.append(el("span", { class: "task-detail-item-ref mono" }, item.image_ref));
+        box.append(head);
+        if (item.prompt) box.append(detailText(item.prompt));
+        if (item.error) box.append(detailText(item.error, true));
+        if (!item.prompt && !item.error) box.append(detailText("（还没有记录）", true));
+        list.append(box);
+      });
+      nodes.push(list);
+    }
+    return nodes;
+  }
+
   function taskLine(task) {
     const prompt = task.prompt || "（无提示词）";
-    const row = el("div", { class: "task-line" });
+    const id = String(task.task_id || "");
+    const entry = el("div", { class: "task-entry" });
+    const row = el("div", {
+      class: "task-line",
+      role: "button",
+      tabindex: "0",
+      "aria-expanded": "false",
+      title: "点开看完整提示词与每张明细",
+    });
     row.append(
+      el("span", { class: "task-caret", "aria-hidden": "true" }, "▸"),
       el("span", { class: "task-line-time mono" }, taskTime(task.created_at)),
       el("span", { class: "task-line-prompt", title: prompt }, prompt),
       taskStatusCell(task)
     );
-    return row;
+    const detail = el("div", { class: "task-detail", hidden: true });
+    const drawDetail = () => detail.replaceChildren(...taskDetail(task));
+    const setOpen = (open) => {
+      if (open) {
+        openTasks.add(id);
+        drawDetail();
+        detail.hidden = false;
+        entry.classList.add("is-open");
+        row.setAttribute("aria-expanded", "true");
+      } else {
+        openTasks.delete(id);
+        detail.hidden = true;
+        entry.classList.remove("is-open");
+        row.setAttribute("aria-expanded", "false");
+      }
+    };
+    row.addEventListener("click", () => setOpen(!openTasks.has(id)));
+    row.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      setOpen(!openTasks.has(id));
+    });
+    if (openTasks.has(id)) setOpen(true);
+    entry.append(row, detail);
+    return entry;
   }
 
   function taskList(tasks) {
     const list = el("div", { class: "task-list" });
-    for (const task of tasks) list.append(taskLine(task));
+    const alive = new Set();
+    for (const task of tasks) {
+      alive.add(String(task.task_id || ""));
+      list.append(taskLine(task));
+    }
+    // 记录被保留期清掉后，展开状态也别无限长大。
+    for (const id of [...openTasks]) if (!alive.has(id)) openTasks.delete(id);
     return list;
   }
 

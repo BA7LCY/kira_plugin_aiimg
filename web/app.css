@@ -946,6 +946,131 @@ table.data .mono {
   color: var(--danger);
 }
 
+/* 任务行可展开：默认只留一行提示词，点开才是完整内容与每张明细。 */
+.task-entry {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--line);
+}
+
+.task-entry:last-child {
+  border-bottom: 0;
+}
+
+.task-entry .task-line {
+  border-bottom: 0;
+  cursor: pointer;
+}
+
+.task-entry .task-line:hover,
+.task-entry .task-line:focus-visible {
+  background: var(--ghost-bg);
+}
+
+.task-caret {
+  flex: 0 0 auto;
+  width: 10px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1;
+  transition: transform 0.15s ease;
+}
+
+.task-entry.is-open .task-caret {
+  transform: rotate(90deg);
+}
+
+.task-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 16px 14px 38px;
+}
+
+.task-detail[hidden] {
+  display: none;
+}
+
+.task-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+}
+
+.task-detail-meta-row {
+  display: flex;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.task-detail-meta-label {
+  color: var(--muted);
+}
+
+.task-detail-meta-value {
+  font-family: var(--mono);
+}
+
+.task-detail-label {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.task-detail-text {
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.task-detail-text.is-muted {
+  color: var(--muted);
+}
+
+.task-detail-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.task-detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--line);
+}
+
+.task-detail-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.task-detail-item-index,
+.task-detail-item-ref {
+  color: var(--muted);
+}
+
+.task-detail-item-state.is-done {
+  color: var(--ok);
+}
+
+.task-detail-item-state.is-failed {
+  color: var(--danger);
+}
+
+.task-detail-item-state.is-running {
+  color: var(--info);
+}
+
+.task-detail-item-state.is-queued,
+.task-detail-item-state.is-cancelled {
+  color: var(--muted);
+}
+
 .chip {
   display: inline-flex;
   align-items: center;
@@ -2381,6 +2506,14 @@ html[data-theme="dark"] .startup-banner {
 
   .preset-edit-row .preset-prompt {
     grid-column: 1 / 2;
+  }
+
+  .task-caret {
+    display: none;
+  }
+
+  .task-detail {
+    padding-left: 12px;
   }
 
   .task-line {
