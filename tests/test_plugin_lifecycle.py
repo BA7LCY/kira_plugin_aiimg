@@ -1241,6 +1241,119 @@ def test_config_save_reports_from_the_live_instance(monkeypatch, plugin_module, 
     assert manager.saved
 
 
+class _HostAwareManager(_FakeManager):
+    """宿主结构齐全的管理器：记录热重建次数，供原地保存用例断言。"""
+
+    def __init__(self, config, plugin_id):
+        super().__init__(config)
+        self.plugin_configs = {plugin_id: dict(config)}
+        self.rebuilt = 0
+
+    async def update_plugin_config(self, plugin_id, config):
+        self.rebuilt += 1
+        return await super().update_plugin_config(plugin_id, config)
+
+
+class _ClosableRegistry:
+    def __init__(self):
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
+
+
+def _save_payload(config, **extra):
+    return {
+        "revision": settings_mod.revision(config),
+        "config": {"section_features": {"draw_default_output": "2K"}},
+        **extra,
+    }
+
+
+def test_config_save_writes_in_place_without_rebuilding_the_plugin(monkeypatch, plugin_module, tmp_path):
+    """改设置不该重建插件：宿主重建会 terminate 旧实例并停掉在跑的任务。"""
+    _fastapi_stub(monkeypatch)
+    config = _config()
+    manager = _HostAwareManager(config, plugin_module.PLUGIN_ID)
+    plugin = plugin_module.AIImagePlugin(_Ctx(tmp_path), config)
+    plugin.ctx.plugin_mgr = manager
+    plugin._data_dir = tmp_path
+    folder = tmp_path / "host-config" / "plugins"
+    monkeypatch.setattr(plugin_module.kira_runtime, "_host_plugin_config_dir", lambda: folder)
+
+    payload = asyncio.run(plugin.api_save_config(_save_payload(config, allow_reload=True)))
+
+    assert payload["config"]["section_features"]["draw_default_output"] == "2K"
+    assert manager.rebuilt == 0
+    written = json.loads((folder / f"{plugin_module.PLUGIN_ID}.json").read_text(encoding="utf-8"))
+    assert written["section_features"]["draw_default_output"] == "2K"
+    assert manager.plugin_configs[plugin_module.PLUGIN_ID]["section_features"]["draw_default_output"] == "2K"
+    assert plugin.plugin_cfg["section_features"]["draw_default_output"] == "2K"
+
+
+def test_busy_config_save_asks_first_and_says_tasks_keep_running(monkeypatch, plugin_module, tmp_path):
+    _fastapi_stub(monkeypatch)
+    config = _config()
+    manager = _HostAwareManager(config, plugin_module.PLUGIN_ID)
+    plugin = plugin_module.AIImagePlugin(_Ctx(tmp_path), config)
+    plugin.ctx.plugin_mgr = manager
+    plugin._store = types.SimpleNamespace(count_active=lambda: 2)
+
+    with pytest.raises(_HTTPException) as exc:
+        asyncio.run(plugin.api_save_config(_save_payload(config)))
+
+    assert exc.value.status_code == 409
+    assert "2 个任务在跑" in exc.value.detail
+    assert "不会打断" in exc.value.detail
+    assert manager.rebuilt == 0
+
+
+def test_config_save_falls_back_to_the_host_when_in_place_is_unavailable(monkeypatch, plugin_module, tmp_path):
+    _fastapi_stub(monkeypatch)
+    config = _config()
+    manager = _HostAwareManager(config, plugin_module.PLUGIN_ID)
+    plugin = plugin_module.AIImagePlugin(_Ctx(tmp_path), config)
+    plugin.ctx.plugin_mgr = manager
+    plugin._data_dir = tmp_path
+    monkeypatch.setattr(plugin_module.kira_runtime, "_host_plugin_config_dir", lambda: None)
+
+    payload = asyncio.run(plugin.api_save_config(_save_payload(config)))
+
+    assert manager.rebuilt == 1
+    assert payload["config"]["section_features"]["draw_default_output"] == "2K"
+
+
+def test_old_registry_waits_for_running_tasks_before_closing(plugin_module, tmp_path):
+    plugin = plugin_module.AIImagePlugin(_Ctx(tmp_path), _config())
+    plugin._data_dir = tmp_path
+    active = {"count": 1}
+    plugin._store = types.SimpleNamespace(count_active=lambda: active["count"])
+    old = _ClosableRegistry()
+    plugin._registry = old
+
+    asyncio.run(plugin._reload_registry())
+    assert old.closed is False
+    assert plugin._retired_registries == [old]
+
+    active["count"] = 0
+    asyncio.run(plugin._close_retired_registries())
+    assert old.closed is True
+    assert plugin._retired_registries == []
+
+
+def test_old_registry_closes_right_away_when_nothing_is_running(plugin_module, tmp_path):
+    plugin = plugin_module.AIImagePlugin(_Ctx(tmp_path), _config())
+    plugin._data_dir = tmp_path
+    plugin._store = types.SimpleNamespace(count_active=lambda: 0)
+    old = _ClosableRegistry()
+    plugin._registry = old
+
+    asyncio.run(plugin._reload_registry())
+
+    assert old.closed is True
+    assert plugin._retired_registries == []
+
+
 def _video_config_fixture():
     config = _config()
     config["providers"] = [

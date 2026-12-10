@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
+import os
 from collections.abc import Callable, Mapping
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -263,6 +265,21 @@ class KiraSessions:
         await update(sid, capabilities)
 
 
+def _host_plugin_config_dir() -> Path | None:
+    """宿主插件配置目录；插件以独立包运行时拿不到，返回 None 让调用方回退。"""
+    try:
+        from core.plugin import manager as host_manager
+    except Exception:
+        return None
+    folder = getattr(host_manager, "PLUGIN_CONFIG_DIR", None)
+    if folder is None:
+        return None
+    try:
+        return Path(folder)
+    except TypeError:
+        return None
+
+
 @dataclass(frozen=True)
 class KiraPluginConfig:
     get_plugin_manager: Getter
@@ -271,6 +288,42 @@ class KiraPluginConfig:
     def get_config(self) -> dict[str, Any] | None:
         lookup = _method(self.get_plugin_manager, "get_plugin_config")
         return lookup(self.plugin_id) if lookup is not None else None
+
+    def save_without_reload(self, config: dict[str, Any]) -> bool:
+        """原地保存插件配置，避免宿主 init_plugin 热重建打断在跑的任务。
+
+        宿主 update_plugin_config 保存后必定重建实例，旧实例 terminate 会停掉队列；
+        这里按宿主相同的目录、文件名与缩进写盘，再同步宿主内存里的配置字典。
+        宿主结构不可识别或写盘失败时返回 False，调用方回退到原来的保存路径。
+        """
+        if not isinstance(config, dict):
+            return False
+        manager = self.get_plugin_manager()
+        if manager is None:
+            return False
+        configs = getattr(manager, "plugin_configs", None)
+        if not isinstance(configs, dict):
+            return False
+        folder = _host_plugin_config_dir()
+        if folder is None:
+            return False
+        payload = deepcopy(config)
+        path = folder / f"{self.plugin_id}.json"
+        temp = path.with_name(path.name + ".tmp")
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with temp.open("w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=4, ensure_ascii=False)
+            os.replace(temp, path)
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("[aiimg] 原地保存配置失败，改走宿主保存：%s", exc)
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+        configs[str(self.plugin_id)] = payload
+        return True
 
     async def update_config(self, config: dict[str, Any]) -> Any:
         update = _method(self.get_plugin_manager, "update_plugin_config")
