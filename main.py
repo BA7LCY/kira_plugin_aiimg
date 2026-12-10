@@ -370,6 +370,8 @@ class AIImagePlugin(BasePlugin):
         super().__init__(ctx, cfg)
         self._data_dir: Path | None = None
         self._registry: ProviderRegistry | None = None
+        # 保存配置时换下来的旧连接表：等在跑的任务收尾后再关，避免打断在途请求。
+        self._retired_registries: list[ProviderRegistry] = []
         self._stats = ProviderStats(None)
         self._limiters: dict[str, tuple[int, asyncio.Semaphore]] = {}
         self._store: TaskStore | None = None
@@ -629,6 +631,9 @@ class AIImagePlugin(BasePlugin):
             await self._gallery.close()
         if self._memory is not None:
             self._memory.close()
+        for retired in self._retired_registries:
+            await self._close_registry(retired)
+        self._retired_registries.clear()
         if self._registry is not None:
             await self._registry.close()
         if self._store is not None:
@@ -1051,7 +1056,37 @@ class AIImagePlugin(BasePlugin):
             image_max_bytes=self._advanced_max_bytes(),
         )
         if old is not None:
-            await old.close()
+            await self._retire_registry(old)
+
+    def _active_task_count(self) -> int:
+        """当前还在跑的任务数；读不到按 0 处理，不让收尾卡住。"""
+        try:
+            return int(self._store.count_active()) if self._store is not None else 0
+        except Exception:
+            return 0
+
+    async def _retire_registry(self, registry: ProviderRegistry) -> None:
+        """还有任务在跑就先留着旧连接表，等它们收尾再关。"""
+        if self._active_task_count() > 0:
+            self._retired_registries.append(registry)
+            logger.debug("[aiimg] 还有任务在跑，旧连接表留到任务结束后再关")
+            return
+        await self._close_registry(registry)
+
+    async def _close_retired_registries(self) -> None:
+        """队列空闲时关掉挂起的旧连接表。"""
+        if not self._retired_registries or self._active_task_count() > 0:
+            return
+        retired, self._retired_registries = self._retired_registries, []
+        for registry in retired:
+            await self._close_registry(registry)
+
+    @staticmethod
+    async def _close_registry(registry: ProviderRegistry) -> None:
+        try:
+            await registry.close()
+        except Exception:
+            logger.debug("[aiimg] 关闭旧连接表失败", exc_info=True)
 
     async def _apply_config(self) -> None:
         """Web 管理界面保存新配置后，重新加载连接与限额。"""
@@ -6117,6 +6152,7 @@ class AIImagePlugin(BasePlugin):
         finally:
             if record.status in _TERMINAL_STATUSES:
                 await self._cleanup_task_images(record.task_id)
+            await self._close_retired_registries()
 
     async def _notify_task_finished(self, record: TaskRecord) -> None:
         if not self._ready:
@@ -7259,8 +7295,18 @@ class AIImagePlugin(BasePlugin):
             }
 
     async def _persist_config(self, manager, config: dict) -> tuple[dict, object]:
-        """经兼容端口保存，热重建后只报告新实例，不向退役实例再应用配置。"""
+        """优先原地保存，避免宿主热重建插件把在跑的任务停掉。
+
+        宿主 update_plugin_config 保存后必定 init_plugin，旧实例 terminate 会清空队列；
+        原地保存直接把新配置写盘并同步内存，再热应用连接表与限额，任务继续跑。
+        拿不到宿主结构时回退到热重建，行为与旧版一致。
+        """
         config_port = kira_runtime.KiraPluginConfig(lambda: manager, PLUGIN_ID)
+        if config_port.save_without_reload(config):
+            self.plugin_cfg = config
+            await self._apply_config()
+            logger.info("[aiimg] 配置已原地保存并生效；在跑的任务继续，新任务用新配置")
+            return self.plugin_cfg, self
         updated = await config_port.update_config(config)
         self.plugin_cfg = updated if isinstance(updated, dict) else config
         try:
@@ -7296,7 +7342,8 @@ class AIImagePlugin(BasePlugin):
             if active and not data.get("allow_reload"):
                 logger.warning("[aiimg] 保存配置被拒：还有 %d 个任务在跑", active)
                 raise HTTPException(
-                    409, f"还有 {active} 个任务在跑，确认后会立刻应用新配置"
+                    409,
+                    f"还有 {active} 个任务在跑，新设置会立刻生效、不会打断这些任务",
                 )
             try:
                 submitted = data.get("config")
