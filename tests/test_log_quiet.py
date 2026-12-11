@@ -5,9 +5,15 @@
 """
 
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
-from test_plugin_lifecycle import plugin_module  # noqa: F401
+from test_plugin_lifecycle import (  # noqa: F401
+    _configured_provider_config,
+    _message_event,
+    _ready_plugin,
+    plugin_module,
+)
 from test_resilience import _Backend, _prepare, _record
 
 
@@ -96,3 +102,30 @@ def test_batch_children_stay_silent_until_the_one_summary_line(plugin_module, tm
     assert "p1 1 张" in lines[0]
     assert "接口异常" in lines[0]
 
+
+def test_plain_draw_request_does_not_log_a_refusal(plugin_module, tmp_path, monkeypatch):
+    """原话里带「画」不等于要指定的人出镜，不能留下「拒绝」日志。"""
+    recorder = _recording(monkeypatch, plugin_module)
+
+    async def run():
+        plugin, _ = await _ready_plugin(
+            plugin_module, tmp_path, config=_configured_provider_config()
+        )
+        plugin._submit = AsyncMock(return_value="task-log-quiet")
+        # 先证明记录器抓得到这条日志：构造一次假拒绝，之后「没有拒绝」才有意义。
+        assert json.loads(plugin._image_preflight_denied("generate_image", "假拒绝"))["status"] == "denied"
+        assert any("拒绝 generate_image" in line for line in recorder.at("info"))
+        recorder.records.clear()
+        try:
+            return json.loads(
+                await plugin.generate_image(
+                    _message_event(plugin_module, text="画一张猫"), prompt="一只橘猫"
+                )
+            )
+        finally:
+            await plugin.terminate()
+
+    result = asyncio.run(run())
+
+    assert result["status"] == "accepted"
+    assert [line for line in recorder.at("info", "warning") if "拒绝" in line] == []

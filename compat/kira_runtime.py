@@ -101,6 +101,50 @@ def drop_foreign_tools(tool_set: Any, owner: Any, names: set[str]) -> set[str]:
     return removed
 
 
+def registered_tools(ctx: Any, owner: Any, names: set[str]) -> dict[str, Any]:
+    """从宿主注册表里取本插件注册的工具；请求副本可能已被同名工具覆盖。"""
+    manager = getattr(ctx, "tool_mgr", None)
+    tools = getattr(getattr(manager, "tool_set", None), "tools", None)
+    if not isinstance(tools, list):
+        return {}
+    found: dict[str, Any] = {}
+    for tool in tools:
+        name = getattr(tool, "name", "")
+        if name in names and getattr(getattr(tool, "_func", None), "__self__", None) is owner:
+            found[name] = tool
+    return found
+
+
+def restore_owned_tools(tool_set: Any, ctx: Any, owner: Any, names: set[str]) -> set[str]:
+    """把被别的插件同名工具顶掉的本插件入口换回来。
+
+    宿主内置插件在 SYS_HIGH 阶段用同名工具覆盖插件实现；此时只摘掉别人的同名
+    工具会让模型连本插件的入口一起看不到，所以要再用注册表里的实现补齐。
+    """
+    tools = getattr(tool_set, "tools", None)
+    if not isinstance(tools, list) or not names:
+        return set()
+    present = {
+        getattr(tool, "name", "") for tool in tools
+        if getattr(getattr(tool, "_func", None), "__self__", None) is owner
+    }
+    missing = {name for name in names if name not in present}
+    if not missing:
+        return set()
+    available = registered_tools(ctx, owner, missing)
+    add = getattr(tool_set, "add", None)
+    restored = set()
+    for name, tool in available.items():
+        if callable(add):
+            add(tool)
+        elif isinstance(getattr(tool_set, "tools", None), list):
+            tool_set.tools = [
+                item for item in tool_set.tools if getattr(item, "name", "") != name
+            ] + [tool]
+        restored.add(name)
+    return restored
+
+
 def sync_request_tools(req: LLMRequest) -> None:
     """把本轮实际下发的工具列表写回请求。
 
