@@ -8,7 +8,10 @@ from copy import deepcopy
 
 # 这几种字段每轮都给一句说明；其余字段常驻但只给类型和枚举，省上下文也给模型留了入口。
 _IMAGE_FIELDS = {
-    "generate_image": ("prompt", "model", "aspect_ratio", "count", "prompts", "image"),
+    "generate_image": (
+        "prompt", "model", "aspect_ratio", "count", "prompts", "image",
+        "output_format", "frame_count", "frame_duration_ms",
+    ),
     "edit_image": ("prompt", "model", "image", "aspect_ratio", "count", "prompts", "brief", "selfie"),
 }
 # 枚举值不直观、填错就会坏的字段保留可选值；其余枚举交给服务端校验。
@@ -25,6 +28,9 @@ _SHORT_FIELDS = {
     "prompts": "多条画面，一条一项。",
     "image": "reply/latest/编号。",
     "selfie": "自拍填 true，插件加人设图。",
+    "output_format": "要 GIF 动图填 gif，其余填 png/jpeg/webp/svg。",
+    "frame_count": "GIF 帧数 2-64，默认 9。",
+    "frame_duration_ms": "GIF 每帧毫秒 20-2000，默认 200。",
 }
 # 名单注入用另一组触发词：它只决定要不要告诉模型库里有什么，不参与字段可见性。
 _PEOPLE_CUES = re.compile(

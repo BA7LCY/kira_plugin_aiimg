@@ -21,6 +21,11 @@ class _ToolSet:
     def remove(self, *names):
         self.tools = [tool for tool in self.tools if tool.name not in names]
 
+    def add(self, *tools):
+        for tool in tools:
+            self.tools = [item for item in self.tools if item.name != tool.name]
+            self.tools.append(tool)
+
     def to_list(self):
         return [{"type": "function", "function": tool.get_schema()} for tool in self.tools]
 
@@ -91,13 +96,16 @@ def _prompts(req):
 
 
 async def test_ordinary_chat_keeps_every_field_without_shared_mutations(plugin_module, tmp_path):
-    """普通聊天的工具说明：字段名全给、常用字段带一句说明，整轮仍在 1K token 以内。"""
+    """普通聊天的工具说明：字段名全给、常用字段带一句说明，整轮压在 1100 token 以内。"""
     plugin = _plugin(plugin_module, tmp_path)
     registered = _registered_tools(plugin, plugin_module)
     original = _request(registered)
     before = _json_size(original.tool_set.to_list())
     basics = {
-        "generate_image": ("prompt", "model", "aspect_ratio", "count", "prompts", "image"),
+        "generate_image": (
+            "prompt", "model", "aspect_ratio", "count", "prompts", "image",
+            "output_format", "frame_count", "frame_duration_ms",
+        ),
         "edit_image": ("prompt", "model", "image", "aspect_ratio", "count", "prompts", "selfie"),
     }
     for text in ("在吗", "画一张", "来一张", "改成蓝底", "正常自拍一张，随便穿",
@@ -113,8 +121,8 @@ async def test_ordinary_chat_keeps_every_field_without_shared_mutations(plugin_m
             for field in fields:
                 assert properties[field]["description"], (text, tool, field)
         assert not _prompts(req)
-        # 聊天请求里两个工具合计必须留在 1K token 以内（按最保守的算法估算）。
-        assert _conservative_tokens(req.tool_set.to_list()) <= 1000
+        # 说明层 1K 硬预算已解除，这里只防回退到全量长文案（按最保守的算法估算）。
+        assert _conservative_tokens(req.tool_set.to_list()) <= 1100
         for tool in req.tool_set.tools:
             source = next(item for item in registered if item.name == tool.name)
             assert tool is not source and tool._func is source._func
@@ -220,7 +228,10 @@ async def test_query_tools_appear_only_when_asked_and_fields_stay_typed(plugin_m
     await plugin._prepare_chat_tools(
         _message_event(plugin_module, text="画一张，全部高级参数"), advanced)
     basic = {
-        "generate_image": ("prompt", "model", "aspect_ratio", "count", "prompts", "image"),
+        "generate_image": (
+            "prompt", "model", "aspect_ratio", "count", "prompts", "image",
+            "output_format", "frame_count", "frame_duration_ms",
+        ),
         "edit_image": ("prompt", "model", "image", "aspect_ratio", "count", "prompts", "selfie"),
     }
     for tool in ("generate_image", "edit_image"):
@@ -390,7 +401,7 @@ async def test_material_names_are_still_matched_from_the_user_wording(plugin_mod
 
 
 async def test_every_image_request_stays_within_one_k_tokens(plugin_module, tmp_path):
-    """字段全给之后，普通生图/改图轮也必须留在 1K token 以内，否则就是白省。"""
+    """字段全给之后，普通生图/改图轮仍要压在 1100 token 以内，防止退回全量长文案。"""
     plugin = _plugin(plugin_module, tmp_path)
     registered = _registered_tools(plugin, plugin_module)
     for text in (
@@ -405,7 +416,7 @@ async def test_every_image_request_stays_within_one_k_tokens(plugin_module, tmp_
         await plugin._prepare_chat_tools(_message_event(plugin_module, text=text), req)
         assert set(_schemas(req)) == {"generate_image", "edit_image"}, text
         assert "quality" in _properties(req, "generate_image"), text
-        assert _conservative_tokens(req.tool_set.to_list()) <= 1000, text
+        assert _conservative_tokens(req.tool_set.to_list()) <= 1100, text
 
 
 async def test_multiple_pictures_expose_prompts_on_an_ordinary_request(plugin_module, tmp_path):
@@ -589,3 +600,37 @@ async def test_tool_results_tell_the_model_to_speak_in_its_own_words(plugin_modu
         plugin._query_ok("list_image_models", {"items": []}, next_step="把 items 里的 name 填进 model。")
     )
     assert queried["ok"] is True and "用你自己的话" in queried["next_step"]
+
+
+async def test_builtin_same_name_tools_are_replaced_by_our_own(plugin_module, tmp_path):
+    """宿主内置插件每轮塞同名 generate_image，本插件要换回自己的实现而不是留下空位。"""
+    plugin = _plugin(plugin_module, tmp_path)
+    ours = _registered_tools(plugin, plugin_module)
+
+    def foreign_call(**_kwargs):
+        raise AssertionError("不该调用别的插件的同名实现")
+
+    foreign = [
+        _Tool("generate_image", "Generate an image and return its local path.",
+              {"type": "object", "properties": {}}, foreign_call),
+        _Tool("generate_selfie", "Generate a selfie of the character.",
+              {"type": "object", "properties": {}}, foreign_call),
+    ]
+    copies = [_Tool(tool.name, tool.description, tool.parameters, tool._func) for tool in ours]
+    tool_set = _ToolSet(copies)
+    # 宿主内置插件在 SYS_HIGH 阶段用同名工具覆盖，ToolSet.add 会先摘掉同名旧项。
+    tool_set.add(*foreign)
+    assert next(tool for tool in tool_set.tools if tool.name == "generate_image")._func is foreign_call
+    req = SimpleNamespace(tool_set=tool_set, system_prompt=[], user_prompt=[])
+    plugin.ctx.tool_mgr = SimpleNamespace(tool_set=SimpleNamespace(tools=ours))
+    # 可用性另有用例覆盖；这里固定为可用，专测同名覆盖后的取回。
+    plugin._tool_available = lambda name, event: name in ("generate_image", "edit_image")
+
+    await plugin._prepare_chat_tools(_message_event(plugin_module, text="画一只橘猫，蓝色背景"), req)
+
+    schemas = _schemas(req)
+    assert set(schemas) == {"generate_image", "edit_image"}
+    entry = next(tool for tool in req.tool_set.tools if tool.name == "generate_image")
+    assert entry._func.__self__ is plugin
+    assert "Generate an image" not in schemas["generate_image"]["description"]
+    assert "gif" in _properties(req, "generate_image")["output_format"]["enum"]

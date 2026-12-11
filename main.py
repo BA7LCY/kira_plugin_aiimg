@@ -2380,21 +2380,22 @@ class AIImagePlugin(BasePlugin):
         # 原话要指定的人出镜时，纯文生图拿不到人设或人物库参考图，先指路改道。
         turn_text = kira_runtime.current_user_text(event)
         if people_mod.has_cast_cue(turn_text):
-            denied = self._image_preflight_denied(
-                "generate_image",
-                "原话要指定的人出镜，纯文生图没有参考图：机器人自拍填 selfie=true，"
-                '用户本人独照填 people=["me"]，人物库里的人填 people 里的准确名字',
-                use_edit=self._feature_on("edit_enabled"),
-            )
-            if people_mod.wants_person_reference(None, turn_text):
-                return denied
-            try:
-                library: Any = self._person_library()
-            except Exception as exc:
-                logger.warning("[aiimg] 人物库读取失败：%s", exc)
-                library = None
-            if library is not None and people_mod.wants_person_reference(library, turn_text):
-                return denied
+            # 只有真要参考图时才构造拒绝；构造会打一行「拒绝」日志，白构造就是假报错。
+            needs_reference = people_mod.wants_person_reference(None, turn_text)
+            if not needs_reference:
+                try:
+                    library: Any = self._person_library()
+                except Exception as exc:
+                    logger.warning("[aiimg] 人物库读取失败：%s", exc)
+                    library = None
+                needs_reference = library is not None and people_mod.wants_person_reference(library, turn_text)
+            if needs_reference:
+                return self._image_preflight_denied(
+                    "generate_image",
+                    "原话要指定的人出镜，纯文生图没有参考图：机器人自拍填 selfie=true，"
+                    '用户本人独照填 people=["me"]，人物库里的人填 people 里的准确名字',
+                    use_edit=self._feature_on("edit_enabled"),
+                )
         retry_of = ""
         reused: dict[str, Any] = {}
         frozen_model_plan: list[dict] | None = None
@@ -6644,6 +6645,22 @@ class AIImagePlugin(BasePlugin):
         if _notification_extra(event):
             kira_runtime.sync_request_tools(req)
             return
+        # 宿主内置插件在 SYS_HIGH 阶段用同名工具覆盖本插件的实现，
+        # 摘掉别人的同名工具后要换回自己注册的那份，否则模型看不到这个入口。
+        allowed = self._can_use(
+            self._user_id(event), self._adapter_name(event), self._group_id(event)
+        )
+        restored = kira_runtime.restore_owned_tools(
+            req.tool_set, self.ctx, self,
+            {
+                name for name in TOOL_NAMES
+                if name in FOREIGN_TOOL_NAMES
+                and allowed
+                and self._tool_available(name, event)
+            },
+        )
+        if restored:
+            logger.debug("[aiimg] 取回被同名工具顶掉的入口：%s", "、".join(sorted(restored)))
         text = kira_runtime.current_user_text(event)
         casting_intent = await self._explicit_cast_request(text)
         hidden = {name for name in TOOL_NAMES if not tool_exposure.wants_tool(name, text)}
