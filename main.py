@@ -6681,7 +6681,7 @@ class AIImagePlugin(BasePlugin):
                  if name in visible and presets.get(name)]
         if lines:
             intro = self._prompts("presets_prompt", "") if browse_presets else ""
-            self._set_tool_hint(req, "aiimg_presets", "\n".join(filter(None, (
+            self._set_front_hint(req, "aiimg_presets", "\n".join(filter(None, (
                 intro, "点名预设只填名称，插件会展开正文。", *lines,
             ))))
 
@@ -6709,14 +6709,15 @@ class AIImagePlugin(BasePlugin):
             hints.append(index)
             hints.append("用户点名的名字不在上面这份名单里时，直接说没有这个模型，不要改用其他插件的生图或视频工具。")
         if hints:
-            self._set_tool_hint(req, "aiimg_models", "\n".join(hints))
+            self._set_front_hint(req, "aiimg_models", "\n".join(hints))
 
     @staticmethod
     def _set_user_hint(req: LLMRequest, name: str, content: str) -> None:
         """写进最新用户消息的尾部。
 
         每轮都会变的内容（进度、图片张数）如果放进 system_prompt，上游前缀缓存
-        从 system 之后整段失效，等于把整段历史按未命中重新计价。
+        从 system 之后整段失效，等于把整段历史按未命中重新计价。环境事实（模型
+        目录、预设、摄影棚、人物库）走 _set_front_hint，写在这条消息的最前面。
         """
         for prompt in req.user_prompt:
             if getattr(prompt, "name", "") == name:
@@ -6726,13 +6727,27 @@ class AIImagePlugin(BasePlugin):
             Prompt(content, name=name, source="aiimg", persist=False)
         )
 
-    @staticmethod
-    def _set_tool_hint(req: LLMRequest, name: str, content: str) -> None:
-        for prompt in req.system_prompt:
+    # 每轮都会变的环境事实（模型目录、预设、摄影棚、人物库）一律写进最新用户消息，
+    # 不写 system：system 一变，上游前缀缓存从 system 之后（含全部历史）整段失效。
+    # 框架会把 sessions/chat_env/time 搬到最新用户消息最前面并包上 <system_reminder>，
+    # 插件钩子跑在那一步之前，所以插到 user_prompt 开头就落在 time 之后、用户原话之前。
+    _FRONT_HINT_ORDER = ("aiimg_models", "aiimg_presets", "aiimg_studio", "aiimg_people")
+
+    @classmethod
+    def _set_front_hint(cls, req: LLMRequest, name: str, content: str) -> None:
+        """写进最新用户消息的最前面，固定顺序，绝不写 system。"""
+        for prompt in req.user_prompt:
             if getattr(prompt, "name", "") == name:
                 prompt.content = content
                 return
-        req.system_prompt.append(Prompt(content, name=name, source="aiimg", persist=False))
+        order = cls._FRONT_HINT_ORDER
+        rank = order.index(name) if name in order else len(order)
+        index = 0
+        for position, prompt in enumerate(req.user_prompt):
+            hint_name = getattr(prompt, "name", "")
+            if hint_name in order and order.index(hint_name) < rank:
+                index = position + 1
+        req.user_prompt.insert(index, Prompt(content, name=name, source="aiimg", persist=False))
 
     # -- 摄影棚 ----------------------------------------------------------
     # 用户原话里明确点了素材，就算随机开关关着也照抽一次；
@@ -6917,7 +6932,7 @@ class AIImagePlugin(BasePlugin):
             logger.warning("[aiimg] 摄影棚索引生成失败：%s", exc)
             return
         if line:
-            self._set_tool_hint(req, "aiimg_studio", line)
+            self._set_front_hint(req, "aiimg_studio", line)
 
     @on.llm_request()
     async def _inject_people_index(self, event, req: LLMRequest, *_):
@@ -6936,7 +6951,7 @@ class AIImagePlugin(BasePlugin):
             return
         line = people_mod.index_line(names)
         if line:
-            self._set_tool_hint(req, "aiimg_people", line)
+            self._set_front_hint(req, "aiimg_people", line)
 
     @on.llm_request(priority=Priority.LOW)
     async def _hide_builtin_media_tags(self, event, req, tag_set, *_):

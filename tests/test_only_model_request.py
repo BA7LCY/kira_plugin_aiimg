@@ -527,7 +527,7 @@ class WiringTests(unittest.TestCase):
         self.assertNotIn("未知名称先查list_image_models", src)
         # 三个生成工具的 model 字段各一句；常驻说明 _TOOL_GUIDE 已在 0.15.9 删除。
         self.assertEqual(src.count("只有用户本轮原话点名才填"), 3)
-        self.assertIn('self._set_tool_hint(req, "aiimg_models",', src)
+        self.assertIn('self._set_front_hint(req, "aiimg_models",', src)
         self.assertIn("不要自行补场景、穿搭、光线、表情、镜头或动作", src)
         self.assertIn("_SELFIE_DEFAULT_PROMPT", src)
         self.assertIn("selfie_prompt_prefix", src)
