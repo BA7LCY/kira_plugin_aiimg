@@ -84,7 +84,10 @@ def _conservative_tokens(value):
 
 
 def _prompts(req):
-    return "\n".join(prompt.content for prompt in req.system_prompt)
+    """所有注入行：system 与用户消息两处都算，system 里出现任何一行都算回归。"""
+    return "\n".join(
+        prompt.content for prompt in [*req.system_prompt, *req.user_prompt]
+    )
 
 
 async def test_ordinary_chat_keeps_every_field_without_shared_mutations(plugin_module, tmp_path):
@@ -133,6 +136,25 @@ async def test_named_model_and_preset_are_compact_without_changing_backend(plugi
     selection = plugin_module.models_mod.resolve_request_selection(plugin._provider_config(), "只用安卓画一张")
     assert selection.model == "安卓" and selection.strict
     assert plugin._apply_preset("橘猫", "手办", "generate") == ("合成预设正文A 橘猫", "手办")
+
+
+async def test_per_turn_hints_stay_out_of_the_system_prompt(plugin_module, tmp_path):
+    """每轮变化的环境事实只进最新用户消息，system 保持为空，前缀缓存才不会整段失效。"""
+    plugin = _plugin(plugin_module, tmp_path)
+    req = _request(_registered_tools(plugin, plugin_module))
+    user = SimpleNamespace(name="user_text", content="只用桥接甲的安卓画一张，套手办预设")
+    req.user_prompt.append(user)
+    event = _message_event(plugin_module, text="只用桥接甲的安卓画一张，套手办预设")
+    await plugin._inject_studio_index(event, req)
+    await plugin._inject_people_index(event, req)
+    await plugin._prepare_chat_tools(event, req)
+    # 模型目录与预设写在用户原话之前，system 一个字都没加。
+    assert req.system_prompt == []
+    assert [prompt.name for prompt in req.user_prompt] == [
+        "aiimg_models",
+        "aiimg_presets",
+        "user_text",
+    ]
 
 
 async def test_cast_intent_only_adds_one_sentence_to_the_tool_description(plugin_module, tmp_path):
@@ -298,8 +320,13 @@ async def test_task_notification_keeps_facts_without_any_aiimg_tools(plugin_modu
     await plugin._inject_studio_index(event, req)
     await plugin._prepare_chat_tools(event, req)
     # 通知轮只需要一句话点评：本插件的工具、框架的文件工具和别的插件工具都不该留着。
-    assert req.tool_set.tools == [] and not _prompts(req)
-    assert req.user_prompt[0].name == "aiimg_task_notification"
+    assert req.tool_set.tools == []
+    # 通知轮不注入任何环境事实，只留通知正文与投递说明。
+    assert req.system_prompt == []
+    assert [prompt.name for prompt in req.user_prompt] == [
+        "aiimg_task_notification",
+        "aiimg_delivery_hint",
+    ]
     assert "t7" in req.user_prompt[0].content and "succeeded" in req.user_prompt[0].content
     hint = req.user_prompt[1]
     assert hint.name == "aiimg_delivery_hint"

@@ -899,24 +899,27 @@ async def test_the_shelf_index_only_shows_up_when_the_user_wants_to_browse(plugi
     plugin = await _start(plugin_module, tmp_path)
     try:
         await _shelf(plugin, name="海边", category="scene", prompt="海边沙滩")
-        request = types.SimpleNamespace(system_prompt=[])
+        request = types.SimpleNamespace(system_prompt=[], user_prompt=[])
         for text in ("今天吃什么", "来张自拍", "再拍一张"):
             await plugin._inject_studio_index(_message_event(plugin_module, text=text), request)
-            assert request.system_prompt == []
+            assert request.user_prompt == []
 
         browse = _message_event(plugin_module, text="摄影棚有哪些场景素材")
         await plugin._inject_studio_index(browse, request)
-        assert len(request.system_prompt) == 1
-        line = request.system_prompt[0].content
+        assert request.system_prompt == []
+        assert len(request.user_prompt) == 1
+        line = request.user_prompt[0].content
         assert "自拍素材库" in line and "场景(1)" in line and "studio_list" in line
         assert "海边沙滩" not in line
 
         again = types.SimpleNamespace(
-            system_prompt=[types.SimpleNamespace(name="aiimg_studio", content="旧的")]
+            system_prompt=[],
+            user_prompt=[types.SimpleNamespace(name="aiimg_studio", content="旧的")],
         )
         await plugin._inject_studio_index(browse, again)
-        assert len(again.system_prompt) == 1
-        assert again.system_prompt[0].content == line
+        assert again.system_prompt == []
+        assert len(again.user_prompt) == 1
+        assert again.user_prompt[0].content == line
     finally:
         await plugin.terminate()
 
