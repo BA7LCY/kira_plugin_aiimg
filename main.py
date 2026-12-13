@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .compat import kira_runtime
+from .compat.notification_tools import NotificationToolSnapshots
 from .compat.kira_runtime import (
     BasePlugin,
     PluginPage,
@@ -410,6 +411,7 @@ class AIImagePlugin(BasePlugin):
         self._tiers = ParamTiers(None)
         # 已提交任务、但还欠用户一条确认消息的轮次。
         self._ack_watch: dict[int, dict[str, Any]] = {}
+        self._notification_tools = NotificationToolSnapshots()
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -417,6 +419,7 @@ class AIImagePlugin(BasePlugin):
 
     async def initialize(self):
         """初始化；任何异常都留档后正常返回，保证控制台页面还能注册出来。"""
+        self._notification_tools.clear()
         try:
             await self._initialize()
         except Exception as exc:
@@ -574,6 +577,7 @@ class AIImagePlugin(BasePlugin):
 
     async def terminate(self):
         self._ready = False
+        self._notification_tools.clear()
         self._terminating = True
         if self._termination_task is None:
             # 所有调用者共用一次关闭操作；取消某个调用者不能遗弃
@@ -6507,15 +6511,21 @@ class AIImagePlugin(BasePlugin):
                     persist=False,
                 )
             )
-        # 这一轮只需要一句话点评：工具全部收回，连框架自带的文件工具也不给。
-        # 框架的文件工具只认 data/files、data/temp、data/skills，而本插件的图存在
-        # 自己的数据目录里；留着它们，模型会先猜 data/temp、再猜会话工作区，
-        # 白跑几次调用才回一句话。
-        tools = getattr(req.tool_set, "tools", None)
-        if isinstance(tools, list):
-            req.tool_set.tools = []
-        # 宿主只在构造请求时拍一次工具快照，移除后必须同步，否则模型仍会调用已移除的工具。
-        kira_runtime.sync_request_tools(req)
+        # 保持工具声明稳定，真正调用由执行前守卫拒绝。
+
+    @on.llm_response()
+    async def _remember_chat_tools(self, event, _response, *_):
+        """响应时读取已组装请求，包含 LOW 之后系统钩子注入的工具。"""
+        if not self._ready or _notification_extra(event):
+            self._notification_tools.discard_request(event)
+            return
+        self._notification_tools.capture_final(event, self)
+
+    @on.tool_call(priority=Priority.HIGH)
+    async def _guard_notification_tools(self, ctx, *_):
+        event = getattr(ctx, "event", None)
+        if event is not None and _notification_extra(event):
+            ctx.set_result("本轮只汇报任务结果，不调用工具或重发文件。")
 
     @on.llm_request()
     async def _inject_task_progress(self, event, req: LLMRequest, *_):
@@ -6639,12 +6649,8 @@ class AIImagePlugin(BasePlugin):
         """只裁剪本轮工具副本；注册、权限和任务参数仍按原规则处理。"""
         if not self._ready:
             return
-        # 完成通知轮也一样摘掉：那一轮虽然收回了本插件自己的工具，框架的同名工具还在，
-        # 模型会照名字调用别人的实现（框架自带 generate_selfie 缺底图会直接报错）。
+        # 普通轮与通知轮都不借用其他插件的同名媒体实现。
         kira_runtime.drop_foreign_tools(req.tool_set, self, FOREIGN_TOOL_NAMES)
-        if _notification_extra(event):
-            kira_runtime.sync_request_tools(req)
-            return
         # 宿主内置插件在 SYS_HIGH 阶段用同名工具覆盖本插件的实现，
         # 摘掉别人的同名工具后要换回自己注册的那份，否则模型看不到这个入口。
         allowed = self._can_use(
@@ -6661,6 +6667,11 @@ class AIImagePlugin(BasePlugin):
         )
         if restored:
             logger.debug("[aiimg] 取回被同名工具顶掉的入口：%s", "、".join(sorted(restored)))
+        if _notification_extra(event):
+            self._notification_tools.restore(event, req, self)
+            kira_runtime.sync_request_tools(req)
+            return
+        self._notification_tools.track_request(event, req)
         text = kira_runtime.current_user_text(event)
         casting_intent = await self._explicit_cast_request(text)
         hidden = {name for name in TOOL_NAMES if not tool_exposure.wants_tool(name, text)}

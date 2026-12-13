@@ -319,7 +319,7 @@ async def test_video_still_needs_each_gate_and_an_explicit_request(plugin_module
         assert ("generate_video" in _schemas(req)) is expected
 
 
-async def test_task_notification_keeps_facts_without_any_aiimg_tools(plugin_module, tmp_path):
+async def test_task_notification_keeps_facts_and_current_tools_without_snapshot(plugin_module, tmp_path):
     plugin = _plugin(plugin_module, tmp_path)
     other = _Tool("unrelated", "其他插件", {"properties": {}}, object())
     req = _request([*_registered_tools(plugin, plugin_module), other])
@@ -330,8 +330,9 @@ async def test_task_notification_keeps_facts_without_any_aiimg_tools(plugin_modu
     await plugin._inject_task_notification(event, req)
     await plugin._inject_studio_index(event, req)
     await plugin._prepare_chat_tools(event, req)
-    # 通知轮只需要一句话点评：本插件的工具、框架的文件工具和别的插件工具都不该留着。
-    assert req.tool_set.tools == []
+    # 无上一轮快照时保留当前工具，不再靠清空声明禁止调用。
+    assert "unrelated" in _schemas(req)
+    assert req.tool_set.tools
     # 通知轮不注入任何环境事实，只留通知正文与投递说明。
     assert req.system_prompt == []
     assert [prompt.name for prompt in req.user_prompt] == [
@@ -467,13 +468,17 @@ async def test_installing_the_plugin_takes_over_every_same_named_tool(plugin_mod
         await other._prepare_chat_tools(_message_event(plugin_module, text="来张自拍看看"), req)
         assert "generate_selfie" not in set(_schemas(req))
 
-    # 完成通知轮收回了本插件自己的工具，别人的同名工具同样不能再露出来。
+    # 完成通知保留自有声明，但别人的同名实现仍不能接管。
     event = _message_event(plugin_module, text="来张自拍看看")
     event.messages[-1].extra = {"_aiimg_task": "t9", "_aiimg_facts": {"task_id": "t9", "status": "succeeded"}}
     req = _request([*_registered_tools(plugin, plugin_module), *others, keep])
     await plugin._inject_task_notification(event, req)
     await plugin._prepare_chat_tools(event, req)
-    assert set(_schemas(req)) == set()
+    names = set(_schemas(req))
+    assert "generate_selfie" not in names
+    assert {"generate_image", "edit_image", "read_file"} <= names
+    assert all(tool._func.__self__ is plugin for tool in req.tool_set.tools
+               if tool.name in {"generate_image", "edit_image"})
 
 
 class _ProgressStore:
