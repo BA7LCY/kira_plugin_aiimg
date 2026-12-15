@@ -33,6 +33,132 @@ def test_load_image_provider(tmp_path):
     asyncio.run(registry.close())
 
 
+def test_openai_timeout_field_is_applied(tmp_path):
+    registry = _registry(
+        tmp_path,
+        [
+            {
+                "id": "p1",
+                "template_key": "openai_images",
+                "base_url": "https://ai.example.com/v1",
+                "api_keys": ["sk-1"],
+                "timeout": 10,
+            }
+        ],
+    )
+    assert registry.validate() == []
+    assert registry.get_settings("p1").timeout == 10
+    # async_task 为空时轮询总预算回落 max(60, timeout)。
+    assert registry.get_backend("p1")._task_spec().timeout == 60
+    asyncio.run(registry.close())
+
+
+def test_video_timeout_seconds_still_applies(tmp_path):
+    registry = _registry(
+        tmp_path,
+        [
+            {
+                "id": "v",
+                "template_key": "agnes_video",
+                "base_url": "https://api.agnes.test/v1",
+                "api_keys": ["k"],
+                "timeout_seconds": 1800,
+            }
+        ],
+    )
+    assert registry.get_settings("v").timeout == 1800
+    asyncio.run(registry.close())
+
+
+def test_timeout_defaults_when_absent(tmp_path):
+    registry = _registry(
+        tmp_path,
+        [
+            {
+                "id": "p1",
+                "template_key": "openai_images",
+                "base_url": "https://ai.example.com/v1",
+                "api_keys": ["sk-1"],
+            }
+        ],
+    )
+    assert registry.get_settings("p1").timeout == 600
+    asyncio.run(registry.close())
+
+
+def test_openai_poll_interval_field_is_applied(tmp_path):
+    registry = _registry(
+        tmp_path,
+        [
+            {
+                "id": "p1",
+                "template_key": "openai_images",
+                "base_url": "https://ai.example.com/v1",
+                "api_keys": ["sk-1"],
+                "poll_interval": 30,
+            }
+        ],
+    )
+    assert registry.validate() == []
+    assert registry.get_settings("p1").poll_interval == 30
+    assert registry.get_backend("p1")._task_spec().interval == 30
+    asyncio.run(registry.close())
+
+
+def test_poll_interval_extra_body_takes_precedence(tmp_path):
+    registry = _registry(
+        tmp_path,
+        [
+            {
+                "id": "p1",
+                "template_key": "openai_images",
+                "base_url": "https://ai.example.com/v1",
+                "api_keys": ["sk-1"],
+                "poll_interval": 30,
+                "extra_body": {"poll_interval": 9},
+            }
+        ],
+    )
+    assert registry.get_backend("p1")._task_spec().interval == 9
+    asyncio.run(registry.close())
+
+
+def test_default_size_blank_is_preserved(tmp_path):
+    registry = _registry(
+        tmp_path,
+        [
+            {
+                "id": "p1",
+                "template_key": "openai_images",
+                "base_url": "https://ai.example.com/v1",
+                "api_keys": ["sk-1"],
+                "default_size": "",
+            },
+            {
+                "id": "p2",
+                "template_key": "openai_images",
+                "base_url": "https://ai.example.com/v1",
+                "api_keys": ["sk-1"],
+                "default_size": "512x512",
+            },
+        ],
+    )
+    assert registry.get_settings("p1").default_size == ""
+    assert registry.get_settings("p2").default_size == "512x512"
+    asyncio.run(registry.close())
+
+
+def test_full_url_template_hides_async_fields(tmp_path):
+    from core.settings import TEMPLATE_CATALOG
+    by_key = {item["key"]: item for item in TEMPLATE_CATALOG}
+    assert {"async_mode", "poll_interval", "async_task"}.isdisjoint(
+        by_key["openai_full_url_images"]["fields"]
+    )
+    assert "poll_interval" in by_key["openai_images"]["fields"]
+    registry = _registry(tmp_path, [])
+    asyncio.run(registry.close())
+
+
 def test_missing_required(tmp_path):
     registry = _registry(tmp_path, [{"id": "p", "template_key": "openai_images"}])
     assert registry.has("p") is False

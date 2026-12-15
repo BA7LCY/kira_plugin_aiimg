@@ -99,6 +99,16 @@ class ProviderRegistry:
         max_retries = int(entry.get("max_retries") or 2)
         if template_key == "tensorart_tams" and entry.get("max_retries") is not None:
             max_retries = int(entry["max_retries"])
+        # OpenAI 系模板的超时字段名为 timeout，视频/TAMS 模板为 timeout_seconds；
+        # 配置页保存的是前者，只读后者会让超时设置永远回落到默认值。
+        timeout_value = entry.get("timeout")
+        if timeout_value is None:
+            timeout_value = entry.get("timeout_seconds")
+        # OpenAI 系模板的轮询间隔字段名为 poll_interval，视频/TAMS 为 poll_interval_seconds。
+        poll_interval_value = entry.get("poll_interval_seconds")
+        if poll_interval_value is None:
+            poll_interval_value = entry.get("poll_interval")
+        poll_interval_default = 61 if template_key == "agnes_video" else 5
         settings = ProviderSettings(
             id=str(entry.get("id") or "").strip(),
             template_key=template_key,
@@ -109,9 +119,8 @@ class ProviderRegistry:
                 if str(k).strip()
             ],
             model=str(entry.get("model") or "").strip(),
-            default_size=normalize_size_text(
-                str(entry.get("default_size") or "1024x1024")
-            ),
+            # 留空表示不设连接默认尺寸，由上层回落全局默认输出，不在此填 1024x1024。
+            default_size=normalize_size_text(str(entry.get("default_size") or "")),
             supports_edit=(
                 bool(str(entry.get("full_edit_url") or "").strip())
                 if template_key == "openai_full_url_images"
@@ -123,9 +132,7 @@ class ProviderRegistry:
             balance_login_token=str(entry.get("balance_login_token") or "").strip() if template_key == "tensorart_tams" else "",
             proxy_url=str(entry.get("proxy_url") or "").strip(),
             output_format=str(entry.get("output_format") or "jpeg").strip().lower(),
-            timeout=int(
-                entry.get("timeout_seconds") or DEFAULT_PROVIDER_TIMEOUT_SECONDS
-            ),
+            timeout=int(timeout_value or DEFAULT_PROVIDER_TIMEOUT_SECONDS),
             max_retries=max_retries,
             max_concurrent=max(0, min(32, int(entry.get("max_concurrent") or 0))),
             full_generate_url=str(entry.get("full_generate_url") or "").strip(),
@@ -144,10 +151,7 @@ class ProviderRegistry:
             size=str(entry.get("size") or "720P").strip(),
             aspect_ratio=str(entry.get("aspect_ratio") or "16:9").strip(),
             request_timeout=int(entry.get("request_timeout_seconds") or 120),
-            poll_interval=int(
-                entry.get("poll_interval_seconds")
-                or (5 if template_key == "tensorart_tams" else 61)
-            ),
+            poll_interval=int(poll_interval_value or poll_interval_default),
             poll_retries=(
                 max(0, max_retries) if template_key == "tensorart_tams"
                 else min(5, max(0, int(entry.get("max_retries") or 3)))

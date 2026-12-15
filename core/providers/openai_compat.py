@@ -850,7 +850,11 @@ class OpenAICompatBackend(KeyPoolMixin, ImageBackend):
         raw = getattr(self.settings, "async_task", None) or self.extra_body.get("async_task")
         spec = spec_from_config(
             raw,
-            base_interval=float(self.extra_body.get("poll_interval") or 5),
+            base_interval=float(
+                self.extra_body.get("poll_interval")
+                or getattr(self.settings, "poll_interval", None)
+                or 5
+            ),
             base_timeout=max(60, int(self.settings.timeout or 600)),
         )
         self._cached_task_spec = spec
