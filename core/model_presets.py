@@ -48,6 +48,9 @@ PARAMETERS_BY_TEMPLATE = {
         "enable_stream_generate", "enable_stream_edit",
     ),
     "openai_full_url_images": ("extra_body", "edit_model"),
+    "gemini_native": ("extra_body",),
+    "gitee_ai": ("extra_body",),
+    "flow_tools": (),
     "agnes_video": ("extra_body", "mode", "seconds", "size", "aspect_ratio"),
     "tensorart_tams": ("tams", "mode", "seconds", "aspect_ratio"),
 }
@@ -56,6 +59,9 @@ _TEMPLATE_FEATURES = {
     "openai_images": IMAGE_FEATURES,
     "openai_chat": IMAGE_FEATURES,
     "openai_full_url_images": IMAGE_FEATURES,
+    "gemini_native": IMAGE_FEATURES,
+    "gitee_ai": IMAGE_FEATURES,
+    "flow_tools": (),
     "agnes_video": ("generate_video",),
     "tensorart_tams": FEATURES,
 }

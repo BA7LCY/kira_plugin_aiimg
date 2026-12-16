@@ -749,6 +749,9 @@ async def test_api_config_returns_editable_payload(plugin_module, tmp_path):
         "openai_full_url_images",
         "agnes_video",
         "tensorart_tams",
+        "gemini_native",
+        "gitee_ai",
+        "flow_tools",
     }
     assert payload["sections"]["section_queue"]["fields"]["max_running"]["type"] == "integer"
     assert payload["features"][0]["key"] == "generate_image"
@@ -3547,6 +3550,7 @@ def test_tool_names_expose_current_tools(plugin_module):
         "find_image",
         "list_image_models",
         "studio_list",
+        "flow_image_tool",
     )
     assert plugin_module.READ_ONLY_TOOLS == ("find_image", "list_image_models", "studio_list")
 

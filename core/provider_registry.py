@@ -13,6 +13,9 @@ from .logbook import get_logger
 from .net import URLFetchPolicy
 from .providers.agnes_video import AgnesVideoService
 from .providers.base import ImageBackend, ProviderSettings, VideoBackend
+from .providers.flow_tools import FlowToolsBackend
+from .providers.gemini_native import GeminiNativeBackend
+from .providers.gitee_ai import GiteeAIBackend
 from .providers.openai_chat import OpenAIChatImageBackend
 from .providers.openai_compat import OpenAICompatBackend
 from .providers.openai_full_url import OpenAIFullURLBackend
@@ -24,6 +27,7 @@ DEFAULT_PROVIDER_TIMEOUT_SECONDS = 600
 
 _IMAGE_TEMPLATES = {
     "openai_images", "openai_chat", "openai_full_url_images", "tensorart_tams",
+    "gemini_native", "gitee_ai", "flow_tools",
 }
 _VIDEO_TEMPLATES = {"agnes_video", "tensorart_tams"}
 
@@ -32,6 +36,9 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "openai_images": ("base_url",),
     "openai_chat": ("base_url",),
     "openai_full_url_images": ("full_generate_url",),
+    "gemini_native": ("base_url",),
+    "gitee_ai": (),
+    "flow_tools": ("base_url",),
     "agnes_video": ("base_url", "api_keys"),
     "tensorart_tams": ("base_url", "api_keys"),
 }
@@ -122,7 +129,9 @@ class ProviderRegistry:
             # 留空表示不设连接默认尺寸，由上层回落全局默认输出，不在此填 1024x1024。
             default_size=normalize_size_text(str(entry.get("default_size") or "")),
             supports_edit=(
-                bool(str(entry.get("full_edit_url") or "").strip())
+                False
+                if template_key == "flow_tools"
+                else bool(str(entry.get("full_edit_url") or "").strip())
                 if template_key == "openai_full_url_images"
                 else bool(entry.get("supports_edit", True))
             ),
@@ -130,6 +139,8 @@ class ProviderRegistry:
             tams=deepcopy(tams),
             balance_app_id=str(entry.get("balance_app_id") or "").strip() if template_key == "tensorart_tams" else "",
             balance_login_token=str(entry.get("balance_login_token") or "").strip() if template_key == "tensorart_tams" else "",
+            thinking_level=str(entry.get("thinking_level") or "").strip(),
+            num_inference_steps=int(entry.get("num_inference_steps") or 0),
             proxy_url=str(entry.get("proxy_url") or "").strip(),
             output_format=str(entry.get("output_format") or "jpeg").strip().lower(),
             timeout=int(timeout_value or DEFAULT_PROVIDER_TIMEOUT_SECONDS),
@@ -227,9 +238,12 @@ class ProviderRegistry:
             provider_id = settings.id
             capabilities = []
             if provider_id in self._image:
-                capabilities.append("generate")
-                if settings.supports_edit:
-                    capabilities.append("edit")
+                if settings.template_key == "flow_tools":
+                    capabilities.append("flow_tool")
+                else:
+                    capabilities.append("generate")
+                    if settings.supports_edit:
+                        capabilities.append("edit")
             if provider_id in self._video:
                 capabilities.append("video")
             out.append(
@@ -271,12 +285,47 @@ class ProviderRegistry:
                 backend = OpenAIFullURLBackend(
                     settings, policy=self._policy, image_max_bytes=self._image_max_bytes
                 )
+            elif settings.template_key == "gemini_native":
+                backend = GeminiNativeBackend(
+                    settings, policy=self._policy, image_max_bytes=self._image_max_bytes
+                )
+            elif settings.template_key == "gitee_ai":
+                backend = GiteeAIBackend(
+                    settings, policy=self._policy, image_max_bytes=self._image_max_bytes
+                )
+            elif settings.template_key == "flow_tools":
+                backend = FlowToolsBackend(
+                    settings, policy=self._policy, image_max_bytes=self._image_max_bytes
+                )
             else:
                 backend = OpenAICompatBackend(
                     settings, policy=self._policy, image_max_bytes=self._image_max_bytes
                 )
             self._image_backends[provider_id] = backend
         return backend
+
+    def list_flow_providers(self) -> list[dict]:
+        """返回可用于 Flow 图像工具的连接概要（按配置顺序，只标是否有 Key）。"""
+        out: list[dict] = []
+        for settings in self._ordered_settings():
+            if settings.template_key != "flow_tools":
+                continue
+            out.append(
+                {
+                    "id": settings.id,
+                    "template_key": settings.template_key,
+                    "base_url": settings.base_url,
+                    "has_keys": bool(settings.api_keys),
+                }
+            )
+        return out
+
+    def get_flow_backend(self, provider_id: str) -> FlowToolsBackend:
+        """取 Flow 图像工具连接的后端；不是该模板就报错，不降级成普通生图后端。"""
+        settings = self._image.get(provider_id)
+        if settings is None or settings.template_key != "flow_tools":
+            raise KeyError(f"Flow 服务商不存在: {provider_id}")
+        return self.get_backend(provider_id)  # type: ignore[return-value]
 
     def get_video_backend(self, provider_id: str) -> VideoBackend:
         """按连接 ID 取视频后端；TAMS 通过图片入口复用同一缓存实例。"""

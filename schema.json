@@ -65,6 +65,12 @@
         "default": false,
         "note": "默认关；只能选开或关，JSON 示例 false。开启前要配好可用的视频连接和模型，并设置视频链路；明确点名可只试指定目标。填错类型会拒绝保存；没有可用目标时拒绝生成。"
       },
+      "flow_tools_enabled": {
+        "type": "switch",
+        "name": "Flow 图像工具",
+        "default": true,
+        "note": "允许调用 flow_image_tool 工具（分割、拆图层、放大、SVG 生成与读取）。还要到「服务商」页配好「Flow 图像工具」连接（Base URL 与 API Key）才会出现在模型工具列表里。"
+      },
       "video_whitelist": {
         "type": "textarea",
         "name": "视频白名单",

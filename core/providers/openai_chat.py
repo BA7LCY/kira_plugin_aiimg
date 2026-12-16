@@ -545,6 +545,53 @@ def _aspect_from_size(size: str | None) -> str | None:
     return f"{w_i // gcd}:{h_i // gcd}"
 
 
+_FLOW_RATIO_WORDS = {
+    "1:1": "square",
+    "9:16": "portrait",
+    "16:9": "landscape",
+    "3:4": "three-four",
+    "4:3": "four-three",
+    "2:3": "two-three",
+    "3:2": "three-two",
+    "4:5": "four-five",
+    "5:4": "five-four",
+    "21:9": "ultrawide",
+    "1:4": "one-four",
+    "4:1": "four-one",
+    "1:8": "one-eight",
+    "8:1": "eight-one",
+}
+
+
+def _flow_ratio_word(aspect_ratio: str | None, size: str | None) -> str:
+    """flow2api 风格的模型名宽高比后缀词；识别不了的比例返回空串。"""
+    ratio = str(aspect_ratio or "").strip()
+    if ":" not in ratio:
+        ratio = _aspect_from_size(size) or ""
+    return _FLOW_RATIO_WORDS.get(ratio, "")
+
+
+def _flow_resolution_word(size: str | None, resolution: str | None) -> str:
+    """按目标分辨率档位换算模型名分辨率后缀；只有 2K 以上才拼。"""
+    tier = str(resolution or "").strip().upper()
+    if tier == "2K":
+        return "2k"
+    if tier == "4K":
+        return "4k"
+    text = str(size or "").strip().lower().replace("×", "x")
+    match = re.fullmatch(r"(\d{2,5})x(\d{2,5})", text)
+    if not match:
+        return ""
+    longest = max(int(match.group(1)), int(match.group(2)))
+    if longest >= 6000:
+        return "8k"
+    if longest >= 2600:
+        return "4k"
+    if longest >= 1400:
+        return "2k"
+    return ""
+
+
 def build_media_parts(text: str, image_bytes: list[bytes]) -> list[dict]:
     """组装对话消息的内容数组：图片在前，文字在后。
 
@@ -743,6 +790,34 @@ class OpenAIChatImageBackend(KeyPoolMixin, ImageBackend):
                 f"创建请求因 {type(exc).__name__} 中断：{detail}；无法确认服务商是否已经受理并开始计费；"
                 "为避免同一请求被创建两次，不会自动重发，请到服务商后台核对"
             ) from exc
+
+    def _request_model_name(
+        self,
+        model: str,
+        *,
+        size: str,
+        resolution: str,
+        aspect_ratio: str | None,
+        extra_body: dict,
+    ) -> str:
+        """按 extra_body 开关给实际上线模型名拼 flow2api 风格后缀；缺省不拼。
+
+        开关 append_ratio_to_model / append_resolution_to_model 写在连接级
+        或调用级 extra_body 里。已经带后缀的名字不重复拼；结果里记录的
+        模型名仍是原始名字，不受影响。
+        """
+        name = str(model or "").strip()
+        if not name:
+            return name
+        if extra_body.get("append_ratio_to_model"):
+            word = _flow_ratio_word(aspect_ratio, size)
+            if word and not name.endswith(word) and f"-{word}-" not in name:
+                name = f"{name}-{word}"
+        if extra_body.get("append_resolution_to_model"):
+            word = _flow_resolution_word(size, resolution)
+            if word and not name.endswith(word):
+                name = f"{name}-{word}"
+        return name
 
     async def _post_chat_once(
         self,
@@ -990,6 +1065,13 @@ class OpenAIChatImageBackend(KeyPoolMixin, ImageBackend):
         user_text = self._compose_user_message(
             prompt, size=size, resolution=resolution, **model_kwargs
         )
+        extra_body["model"] = self._request_model_name(
+            str(extra_body.get("model") or final_model),
+            size=size,
+            resolution=resolution,
+            aspect_ratio=aspect_ratio or None,
+            extra_body=extra_body,
+        )
         key = self._next_key()
 
         refs: list[str] = []
@@ -1189,6 +1271,13 @@ class OpenAIChatImageBackend(KeyPoolMixin, ImageBackend):
         model_kwargs = {"_settings": settings} if settings is not None else {}
         user_text = self._compose_user_message(
             prompt, size=size, resolution=resolution, **model_kwargs
+        )
+        extra_body["model"] = self._request_model_name(
+            str(extra_body.get("model") or final_model),
+            size=size,
+            resolution=resolution,
+            aspect_ratio=aspect_ratio or None,
+            extra_body=extra_body,
         )
         key = self._next_key()
 

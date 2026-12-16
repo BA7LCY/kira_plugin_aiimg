@@ -230,6 +230,10 @@ class ProviderSettings:
     # 可选的官方账户查询凭据，与生成密钥分开保存。
     balance_app_id: str = ""
     balance_login_token: str = ""
+    # Gemini 官方接口的思考强度（low/medium/high），空表示不发送。
+    thinking_level: str = ""
+    # Gitee AI 异步接口的扩散步数，0 表示不发送（接口默认 4）。
+    num_inference_steps: int = 0
 
 
 _MODEL_SETTING_FIELDS = (

@@ -10,6 +10,55 @@ def _registry(tmp_path: Path, providers: list[dict]) -> ProviderRegistry:
     return ProviderRegistry({"providers": providers}, data_dir=tmp_path)
 
 
+def test_gemini_native_settings_and_backend(tmp_path):
+    from core.providers.gemini_native import GeminiNativeBackend
+
+    registry = _registry(
+        tmp_path,
+        [
+            {
+                "id": "g1",
+                "template_key": "gemini_native",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/models",
+                "api_keys": ["sk-1"],
+                "timeout": 42,
+                "thinking_level": "high",
+            }
+        ],
+    )
+    assert registry.validate() == []
+    settings = registry.get_settings("g1")
+    assert settings.timeout == 42
+    assert settings.thinking_level == "high"
+    assert isinstance(registry.get_backend("g1"), GeminiNativeBackend)
+    asyncio.run(registry.close())
+
+
+def test_gitee_ai_settings_and_backend(tmp_path):
+    from core.providers.gitee_ai import GiteeAIBackend
+
+    registry = _registry(
+        tmp_path,
+        [
+            {
+                "id": "t1",
+                "template_key": "gitee_ai",
+                "api_keys": ["sk-1"],
+                "num_inference_steps": 7,
+                "poll_interval": 3,
+            }
+        ],
+    )
+    assert registry.validate() == []
+    settings = registry.get_settings("t1")
+    assert settings.num_inference_steps == 7
+    assert settings.poll_interval == 3
+    backend = registry.get_backend("t1")
+    assert isinstance(backend, GiteeAIBackend)
+    assert backend.base_url == "https://ai.gitee.com/v1"
+    asyncio.run(registry.close())
+
+
 def test_load_image_provider(tmp_path):
     registry = _registry(
         tmp_path,

@@ -125,6 +125,7 @@ TOOL_NAMES = (
     "find_image",
     "list_image_models",
     "studio_list",
+    "flow_image_tool",
 )
 
 # 允许重跑或清理的任务状态；重启遗留的任务会结束为中断状态，
@@ -158,6 +159,7 @@ _KIND_TEXT = {
     "generate_selfie": "自拍",
     "generate_selfie_batch": "自拍批量",
     "generate_video": "视频",
+    "flow_tool": "Flow 图片工具",
 }
 # 投递状态也翻成一句能直接说给用户听的话。
 _DELIVERY_TEXT = {
@@ -1184,7 +1186,22 @@ class AIImagePlugin(BasePlugin):
             return can_edit or can_selfie
         if name == "generate_image":
             return self._feature_on("draw_enabled") and self._has_model_targets("generate_image")
+        if name == "flow_image_tool":
+            return (
+                self._feature_on("flow_tools_enabled", default=True)
+                and self._has_flow_providers()
+            )
         return True
+
+    def _has_flow_providers(self) -> bool:
+        """是否有配好 Key 的 Flow 图像工具连接。"""
+        try:
+            return any(
+                item.get("has_keys")
+                for item in self._registry.list_flow_providers()
+            )
+        except Exception:
+            return False
 
     @on.llm_request()
     async def _hide_unavailable_tools(self, event, req: LLMRequest, *_):
@@ -2060,6 +2077,7 @@ class AIImagePlugin(BasePlugin):
             "edit_image_batch": (self._run_batch, True),
             "generate_selfie_batch": (self._run_batch, True),
             "generate_video": (self._run_video, False),
+            "flow_tool": (self._run_flow_tool, False),
         }
         return runners.get(kind, (self._run_generate, False))
 
@@ -3581,6 +3599,307 @@ class AIImagePlugin(BasePlugin):
             self._forget_task(event, "generate_video", video_prompt, extra, input_path=input_path, expected_task_id=record.task_id)
             raise
         return self._ack_text(record, "已加入视频队列", event)
+
+    @register.tool(
+        name="flow_image_tool",
+        description=(
+            "对已有图片做 Flow 图像工具处理：segment 分割出区域并附标注图，"
+            "decompose 拆成图层图片，upsample 放大到 2k/4k/8k，"
+            "svg_generate 生成 SVG 矢量图，svg_fetch 按 mediaId 读取 SVG。"
+            "需要图片时优先用消息里的图或本会话最近的图片，也可给 image 编号/本地路径或 media_id。"
+        ),
+        params={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["segment", "decompose", "upsample", "svg_generate", "svg_fetch"],
+                    "description": "动作：segment=分割，decompose=拆图层，upsample=放大，svg_generate=生成 SVG，svg_fetch=读取 SVG",
+                },
+                "prompt": {"type": "string", "description": "给上游的提示词；svg_generate 必填其一（提示词/图片/参考媒体），分割拆层时可留空"},
+                "media_id": {"type": "string", "description": "Flow 媒体 ID；已有媒体时填它，可代替图片输入；svg_fetch 必填"},
+                "image": {"type": "string", "description": "图片引用：留空优先本会话最近的图片；也可填本地路径、图片编号或 latest"},
+                "resolution": {"type": "string", "description": "放大分辨率 2k/4k/8k，默认 2k；仅 upsample"},
+                "aspect_ratio": {"type": "string", "description": "画幅比例，如 16:9；不填沿用原图"},
+                "provider": {"type": "string", "description": "Flow 连接ID；只有用户本轮原话点名连接时才填，没点名留空按配置顺序尝试"},
+                "reference_media_ids": {"type": "array", "items": {"type": "string"}, "description": "SVG 生成的参考媒体 ID 列表；仅 svg_generate"},
+            },
+            "required": ["action"],
+        },
+    )
+    async def flow_image_tool(
+        self,
+        event: KiraMessageBatchEvent,
+        action: str = "",
+        prompt: str = "",
+        media_id: str = "",
+        image: str = "",
+        resolution: str = "2k",
+        aspect_ratio: str = "",
+        provider: str = "",
+        reference_media_ids: list[str] | None = None,
+    ) -> str:
+        """提交一次 Flow 图片工具任务；一家连接失败就自动换下一家。"""
+        kind = "flow_tool"
+        if not self._ready or self._store is None or self._registry is None:
+            return self._denied(kind, "插件未就绪")
+        if not self._can_use(
+            self._user_id(event), self._adapter_name(event), self._group_id(event)
+        ):
+            return self._denied(kind, "白名单")
+        if not self._feature_on("flow_tools_enabled", default=True):
+            return self._denied(kind, "Flow 图像工具已关闭")
+        action = str(action or "").strip().lower()
+        if action not in ("segment", "decompose", "upsample", "svg_generate", "svg_fetch"):
+            return self._image_preflight_denied(
+                kind,
+                f"未知动作：{action or '（空）'}；可用 segment/decompose/upsample/svg_generate/svg_fetch",
+            )
+        usable = [
+            item for item in self._registry.list_flow_providers() if item.get("has_keys")
+        ]
+        wanted = str(provider or "").strip()
+        if wanted:
+            if not any(item.get("id") == wanted for item in usable):
+                return self._image_preflight_denied(
+                    kind,
+                    f"连接 {wanted} 不可用；请先到「服务商」页确认「Flow 图像工具」连接并填写 Base URL 与 API Key",
+                )
+            chain = [wanted]
+        else:
+            chain = [str(item["id"]) for item in usable]
+        if not chain:
+            return self._image_preflight_denied(
+                kind,
+                "还没有可用的 Flow 图像工具连接；请先到「服务商」页新建「Flow 图像工具」连接并填写 Base URL 与 API Key",
+            )
+        media_id = str(media_id or "").strip()
+        input_path = self._flow_input_path(event, image)
+        refs = [
+            str(item).strip()
+            for item in (reference_media_ids or [])
+            if str(item).strip()
+        ]
+        if action in ("segment", "decompose", "upsample") and not media_id and not input_path:
+            return self._image_preflight_denied(
+                kind,
+                "需要一张图片或 media_id：请让用户把图片发在消息里，或给出媒体 ID",
+            )
+        if action == "svg_generate" and not str(prompt or "").strip() and not media_id and not input_path and not refs:
+            return self._image_preflight_denied(
+                kind,
+                "SVG 生成需要提示词、图片或参考媒体 ID",
+            )
+        if action == "svg_fetch" and not media_id:
+            return self._image_preflight_denied(kind, "读取 SVG 需要 media_id")
+        record = self._store.create(
+            kind=kind,
+            sid=event.sid,
+            user_id=self._user_id(event),
+            prompt=str(prompt or "").strip() or f"Flow {action}",
+            provider=chain[0],
+            chain=chain,
+            size="",
+            extra={
+                "flow_action": action,
+                "flow_prompt": str(prompt or "").strip(),
+                "input_image": input_path,
+                "media_id": media_id,
+                "resolution": str(resolution or "2k").strip().lower() or "2k",
+                "aspect_ratio": str(aspect_ratio or "").strip(),
+                "reference_media_ids": refs,
+            },
+        )
+        try:
+            await self._submit(record, self._run_flow_tool)
+        except (QueueClosedError, QueueFullError, UserLimitError) as exc:
+            return self._queue_refusal(kind, exc)
+        return self._ack_text(
+            record, "已提交 Flow 图片工具任务，处理完成后会把结果发在这里。", event
+        )
+
+    def _flow_input_path(self, event: Any, ref: str) -> str:
+        """为 Flow 工具挑选一张输入图片：显式路径/编号优先，其次最近的会话图片。"""
+        text = str(ref or "").strip()
+        if text and Path(text).exists():
+            return text
+        if text and text != "latest" and self._memory is not None:
+            try:
+                found = self._memory.resolve(
+                    text, sid=getattr(event, "sid", ""), scoped=self._scoped()
+                )
+            except Exception:
+                found = None
+            if found and Path(str(found)).exists():
+                return str(found)
+        for element in self._message_images(event):
+            for attr in ("file", "image", "url", "path"):
+                value = getattr(element, attr, None)
+                if value and Path(str(value)).exists():
+                    return str(value)
+        record = self._latest_media_task(event)
+        if record is not None:
+            try:
+                payload = json.loads(record.result or "{}")
+            except Exception:
+                payload = {}
+            for path in payload.get("media") or []:
+                if path and Path(str(path)).exists():
+                    return str(path)
+        return ""
+
+    @staticmethod
+    def _flow_caption(action: str, result: Any, provider_id: str, saved: list[str], manifest_name: str) -> str:
+        """把一次 Flow 结果汇成给完成通知的说明。"""
+        lines = [f"Flow {action} 完成（{provider_id}）。"]
+        if result.media_id:
+            lines.append(f"mediaId：{result.media_id}")
+        if action == "segment":
+            lines.append(
+                f"分割出 {len(result.segments)} 个区域。"
+                + ("标注图已保存。" if result.images else "原图不可用，未生成标注图，框选坐标在清单里。")
+            )
+        elif action == "decompose":
+            lines.append(f"共 {len(result.layers)} 层，成功保存 {len(result.images)} 张图片。")
+        elif action == "upsample":
+            if result.images:
+                lines.append(f"放大完成（{result.resolution or '2k'}），结果已保存。")
+            elif result.svg_text:
+                lines.append("放大返回的是 SVG，已保存为 .svg 文件。")
+            else:
+                lines.append("放大结果无法直接识别，原文在清单的 result 字段里。")
+        elif action in ("svg_generate", "svg_fetch"):
+            lines.append(f"SVG 已保存，共 {len(result.layers)} 个图层。")
+        if saved:
+            lines.append("文件：" + "、".join(saved))
+        if getattr(result, "unresolved", None):
+            lines.append(f"另有 {len(result.unresolved)} 项未能直接保存，详见清单。")
+        lines.append(f"清单：{manifest_name}")
+        return "\n".join(lines)
+
+    async def _run_flow_tool(self, record: TaskRecord) -> dict:
+        """按连接顺序执行一次 Flow 工具调用；一家失败就换下一家。"""
+        execution = self._execution_token(record)
+        self._assert_execution(execution)
+        extra = dict(record.extra or {})
+        action = str(extra.get("flow_action") or "").strip()
+        chain = [str(item) for item in (record.chain or []) if str(item).strip()]
+        if not chain:
+            chain = [
+                str(item["id"])
+                for item in self._registry.list_flow_providers()
+                if item.get("has_keys")
+            ]
+        image_bytes = b""
+        input_path = str(extra.get("input_image") or "").strip()
+        if input_path and Path(input_path).exists():
+            image_bytes = await asyncio.to_thread(Path(input_path).read_bytes)
+        media_id = str(extra.get("media_id") or "").strip()
+        backend_prompt = str(extra.get("flow_prompt") or "")
+        aspect_ratio = str(extra.get("aspect_ratio") or "")
+        resolution = str(extra.get("resolution") or "2k")
+        reference_ids = [
+            str(item).strip()
+            for item in (extra.get("reference_media_ids") or [])
+            if str(item).strip()
+        ]
+        last_error = ""
+        last_exc: Exception | None = None
+        for provider_id in chain:
+            self._assert_execution(execution)
+            try:
+                backend = self._registry.get_flow_backend(provider_id)
+            except Exception as exc:
+                last_error = str(exc)
+                last_exc = exc
+                continue
+            started = time.monotonic()
+            try:
+                if action == "segment":
+                    result = await backend.segment(
+                        image=image_bytes or None, media_id=media_id,
+                        prompt=backend_prompt, aspect_ratio=aspect_ratio,
+                    )
+                elif action == "decompose":
+                    result = await backend.decompose(
+                        image=image_bytes or None, media_id=media_id,
+                        prompt=backend_prompt, aspect_ratio=aspect_ratio,
+                    )
+                elif action == "upsample":
+                    result = await backend.upsample(
+                        image=image_bytes or None, media_id=media_id,
+                        resolution=resolution, aspect_ratio=aspect_ratio,
+                    )
+                elif action == "svg_generate":
+                    result = await backend.svg_generate(
+                        prompt=backend_prompt, image=image_bytes or None,
+                        media_id=media_id, reference_media_ids=reference_ids,
+                        aspect_ratio=aspect_ratio,
+                    )
+                elif action == "svg_fetch":
+                    result = await backend.svg_fetch(media_id)
+                else:
+                    raise RuntimeError(f"未知 Flow 动作：{action or '（空）'}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_error = str(exc)
+                last_exc = exc
+                logger.warning(
+                    "[aiimg] Flow 任务 %s 服务商 %s 失败（%dms）：%s",
+                    record.task_id, provider_id,
+                    int((time.monotonic() - started) * 1000), exc,
+                )
+                try:
+                    await self._stats.record_failure(
+                        provider_id, (time.monotonic() - started) * 1000, last_error
+                    )
+                except Exception:
+                    pass
+                continue
+            self._assert_execution(execution)
+            out_dir = self._data_dir / "flow-tools" / record.task_id
+            await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
+            media: list[str] = []
+            saved: list[str] = []
+            for index, candidate in enumerate(result.images):
+                ext = str(candidate.ext or "png").lstrip(".") or "png"
+                path = out_dir / f"{action}-{index + 1}.{ext}"
+                await asyncio.to_thread(Path(path).write_bytes, candidate.data)
+                media.append(str(path))
+                saved.append(path.name)
+            if result.svg_text:
+                svg_path = out_dir / f"{action}.svg"
+                await asyncio.to_thread(svg_path.write_text, result.svg_text, encoding="utf-8")
+                media.append(str(svg_path))
+                saved.append(svg_path.name)
+            manifest_path = out_dir / "manifest.json"
+            manifest_text = json.dumps(result.manifest or {}, ensure_ascii=False, indent=2)
+            await asyncio.to_thread(manifest_path.write_text, manifest_text, encoding="utf-8")
+            self._assert_execution(execution)
+            try:
+                await self._stats.record_success(
+                    provider_id, (time.monotonic() - started) * 1000
+                )
+            except Exception as exc:
+                logger.warning("[aiimg] 任务 %s 记录服务商成功失败：%s", record.task_id, exc)
+            refs = self._remember_media(
+                media, record=record, kind="image", prompt=backend_prompt
+            )
+            return {
+                "media": media,
+                "refs": refs,
+                "provider": provider_id,
+                "model": f"flow-{action}",
+                "size": "",
+                "caption": self._flow_caption(action, result, provider_id, saved, manifest_path.name),
+                "flow_action": action,
+                "flow_media_id": result.media_id,
+                "manifest": str(manifest_path),
+            }
+        raise AcceptedThenFailedError(
+            f"所有 Flow 服务商均失败：{last_error or '无可用服务商'}"
+        ) from last_exc
 
     # resend_image 不再单独注册成工具，实现由合并后的入口调用。
     async def resend_image(

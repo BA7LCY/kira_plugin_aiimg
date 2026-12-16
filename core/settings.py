@@ -114,6 +114,59 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
         ),
     },
     {
+        "key": "gemini_native",
+        "label": "Gemini 官方格式",
+        "kind": "image",
+        "summary": "Gemini 官方 generateContent 接口（也兼容 flow2api 的同组端点）：文字加参考图发过去，图片以 inlineData 返回。尺寸只能用宽高比加分辨率档位近似。",
+        "fields": (
+            "base_url",
+            "api_keys",
+            "default_size",
+            "thinking_level",
+            "key_cooldown_seconds",
+            "extra_body",
+            "proxy_url",
+            "timeout",
+            "max_retries",
+            "max_concurrent",
+        ),
+    },
+    {
+        "key": "gitee_ai",
+        "label": "Gitee AI 生图",
+        "kind": "image",
+        "summary": "调 Gitee AI 接口生图：文生图走 OpenAI 兼容同步接口 /images/generations（默认模型 z-image-turbo），改图走异步接口 /async/images/edits 后轮询结果。",
+        "fields": (
+            "base_url",
+            "api_keys",
+            "default_size",
+            "num_inference_steps",
+            "poll_interval",
+            "key_cooldown_seconds",
+            "extra_body",
+            "proxy_url",
+            "timeout",
+            "max_retries",
+            "max_concurrent",
+        ),
+    },
+    {
+        "key": "flow_tools",
+        "label": "Flow 图像工具",
+        "kind": "image",
+        "summary": "flow2api 的 Flow 专用接口：一张图分割出区域、拆成图层、放大，或生成/读取 SVG 矢量图。用 flow_image_tool 工具调用，不走普通生图链。",
+        "fields": (
+            "base_url",
+            "api_keys",
+            "key_cooldown_seconds",
+            "extra_body",
+            "proxy_url",
+            "timeout",
+            "max_retries",
+            "max_concurrent",
+        ),
+    },
+    {
         "key": "agnes_video",
         "label": "Agnes 视频",
         "kind": "video",
@@ -300,6 +353,18 @@ FIELD_META: dict[str, dict[str, Any]] = {
         "hint": "单次请求最多等多久，默认 600。",
         "minimum": 1,
         "maximum": 3600,
+    },
+    "thinking_level": {
+        "label": "思考强度",
+        "type": "text",
+        "hint": "Gemini 官方接口的思考强度，填 low、medium 或 high；留空不发送。",
+    },
+    "num_inference_steps": {
+        "label": "推理步数",
+        "type": "integer",
+        "hint": "Gitee AI 生图时的扩散步数，默认 4；填 0 表示不发送、用接口默认。",
+        "minimum": 0,
+        "maximum": 100,
     },
     "async_mode": {
         "label": "异步任务",
@@ -1013,6 +1078,8 @@ def provider_defaults(template_key: str) -> dict[str, Any]:
                 "extra_body": {},
             }
         )
+        if template_key == "gitee_ai":
+            values["num_inference_steps"] = 4
     else:
         values.update(
             {

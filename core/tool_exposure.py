@@ -57,6 +57,8 @@ _GALLERY_ACTION = re.compile(r"找|翻|查|取(?:回|出)|下载|发(?:来|给�
 _GALLERY_LOOK = re.compile(r"(?:给我)?看(?:看|一下)?\s*$")
 _VIDEO = re.compile(r"视频|短片|首尾帧|尾帧|首帧.{0,6}动|动起来|\b(?:i2v|t2v|keyframe)\b", re.IGNORECASE)
 _PRESET_QUERY = re.compile(r"预设|风格模板")
+# Flow 图像工具是专用入口：只有明说分割/拆层/放大/SVG 这类操作时才补发，避免常驻普通轮增加体积。
+_FLOW_TOOL = re.compile(r"分割|拆层|图层|抠图|svg|放大|超分|upsample|segment|decompose", re.IGNORECASE)
 _ASK_BEFORE = re.compile(
     r"(?<!检)(?:查(?:一下)?|(?:给我)?看(?:看|一下))\s*"
     r"(?:下?面(?:的)?|现有(?:的)?|全部(?:的)?|可用(?:的)?)?\s*$"
@@ -85,6 +87,8 @@ def wants_tool(name: str, text: str) -> bool:
                    for match in _GALLERY.finditer(text))
     if name == "generate_video":
         return bool(_VIDEO.search(text))
+    if name == "flow_image_tool":
+        return bool(_FLOW_TOOL.search(text))
     return True
 
 
