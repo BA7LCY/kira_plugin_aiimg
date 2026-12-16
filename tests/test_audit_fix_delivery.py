@@ -205,6 +205,7 @@ def _notification_plugin(modules):
         "kira_runtime": modules.runtime, "logger": logging.getLogger(__name__), "time": time, "json": json,
         "DeliveryResult": modules.delivery.DeliveryResult,
         "_NOTIFY_MARKER": "offline_notify", "_ERROR_MARKER": "offline_error",
+        "_NOTIFICATION_TRIGGER": "[AIIMG_TASK_NOTIFICATION]",
         "_facts_text": lambda facts: json.dumps(facts, ensure_ascii=False),
     }
     for name in ("Text", "Image", "Video", "Group", "User", "Session", "KiraMessageEvent", "KiraIMMessage", "MessageChain"):

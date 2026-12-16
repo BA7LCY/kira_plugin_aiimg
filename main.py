@@ -200,6 +200,8 @@ _VIDEO_SECONDS = (4, 12)
 
 _NOTIFY_MARKER = "_aiimg_task"
 _ERROR_MARKER = "_aiimg_task_error"
+# 通知事件正文只负责触发模型轮次；事实由 _inject_task_notification 注入一次。
+_NOTIFICATION_TRIGGER = "[AIIMG_TASK_NOTIFICATION]"
 # 已提交任务等待确认消息的最长时间。
 _ACK_WATCH_TTL = 300.0
 # 接单回执里给聊天模型的一句话：任务已经在跑，别再重复提交。
@@ -6436,11 +6438,11 @@ class AIImagePlugin(BasePlugin):
         """只用事实将一个已结束的任务交给模型。
 
         失败和取消不带媒体；消息链为空的轮次会被丢弃，
-        因此这一行 JSON 也充当随行的消息元素。
+        因此正文只放一个非空 trigger，任务事实由注入钩子统一提供。
         """
         return await self._publish_notification(
             record,
-            [Text(_facts_text(facts))],
+            [Text(_NOTIFICATION_TRIGGER)],
             self._prompts("result_notification_prompt", ""),
             facts,
             marker=_ERROR_MARKER if facts.get("status") != "succeeded" else "",
@@ -6625,7 +6627,7 @@ class AIImagePlugin(BasePlugin):
                 notify_facts["sent_count"] = str(sent_count)
             published = await self._publish_notification(
                 record,
-                [Text(_facts_text(notify_facts))],
+                [Text(_NOTIFICATION_TRIGGER)],
                 template,
                 notify_facts,
                 template_key="result_notification_prompt",
@@ -6807,7 +6809,8 @@ class AIImagePlugin(BasePlugin):
             return
         facts = extra.get("_aiimg_facts") or {}
         template_key = extra.get("_aiimg_template_key") or "result_notification_prompt"
-        template = self._features(template_key, "")
+        # Prompts live on the prompt card; read the same section as the notification publisher.
+        template = self._prompts(template_key, "")
         rendered = render_template(template, **facts).strip() if template else ""
         if not rendered:
             rendered = _facts_text(facts)

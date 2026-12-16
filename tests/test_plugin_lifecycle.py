@@ -1628,10 +1628,11 @@ def test_failed_task_without_a_prompt_asks_the_persona(plugin_module, tmp_path):
     extra = bus.events[0].message.extra
     assert extra["_aiimg_facts"]["error_kind"] == "服务商报错"
     assert "error" not in extra["_aiimg_facts"]
-    # 路由阶段会丢弃空消息链，因此通知需要一行文字作为载体。
+    # 路由阶段会丢弃空消息链，因此通知正文用短 trigger 占位，事实由注入钩子提供。
     chain = bus.events[0].message.chain
     assert len(chain) == 1
-    assert "t1" in chain[0].text
+    assert chain[0].text == plugin_module._NOTIFICATION_TRIGGER
+    assert "t1" not in chain[0].text
 
 
 def test_failed_task_falls_back_to_plain_text(plugin_module, tmp_path):
@@ -1855,6 +1856,153 @@ def test_success_notice_without_a_prompt_still_gives_the_model_facts(
     assert "succeeded" in content
     assert "1024x1024" in content
     assert "fair" in content
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_notification_event_trigger_is_short_and_facts_injected_once(
+    plugin_module, tmp_path, status
+):
+    config = _config()
+    config["section_prompts"]["result_notification_prompt"] = ""
+    plugin = plugin_module.AIImagePlugin(_Ctx(tmp_path), config)
+    bus = _Bus()
+    plugin.ctx.adapter_mgr = _AdapterMgr(_Adapter())
+    plugin.ctx.event_bus = bus
+    plugin._ready = True
+    record = plugin_module.TaskRecord(
+        task_id="t-trigger",
+        kind="generate_image",
+        sid="s1",
+        status=status,
+        error="HTTP 503",
+        extra={"adapter": "qq", "session_type": "gm", "session_id": "g1"},
+    )
+    if status == "failed":
+        asyncio.run(plugin._notify_failure(record))
+    else:
+        asyncio.run(plugin._notify_task_finished(record))
+
+    assert len(bus.events) == 1
+    message = bus.events[0].message
+    assert message.chain[0].text == plugin_module._NOTIFICATION_TRIGGER
+    assert "t-trigger" not in message.chain[0].text
+
+    # Simulate BuildRequestStage's incoming message prompt plus AIIMG's hook.
+    req = _Req()
+    req.user_prompt.append(
+        types.SimpleNamespace(
+            content=message.chain[0].text, name="message", persist=True
+        )
+    )
+    asyncio.run(
+        plugin._inject_task_notification(
+            types.SimpleNamespace(messages=[message]), req, None
+        )
+    )
+    assert [prompt.name for prompt in req.user_prompt] == [
+        "message",
+        "aiimg_task_notification",
+        "aiimg_delivery_hint",
+    ]
+    joined = "\n".join(prompt.content for prompt in req.user_prompt)
+    assert joined.count('"task_id"') == 1
+    assert joined.count("不要调用任何工具") == 1
+
+
+def test_success_notification_event_trigger_is_short_and_facts_injected_once(
+    plugin_module, tmp_path
+):
+    config = _config()
+    config["section_prompts"]["result_notification_prompt"] = ""
+    plugin = plugin_module.AIImagePlugin(_Ctx(tmp_path), config)
+    bus = _Bus()
+    plugin.ctx.adapter_mgr = _AdapterMgr(_Adapter())
+    plugin.ctx.event_bus = bus
+    plugin._ready = True
+
+    async def send_media(*args, **kwargs):
+        return plugin_module.DeliveryResult(True, 1, sent=1, total=1)
+
+    plugin._send_media = send_media
+    record = plugin_module.TaskRecord(
+        task_id="t-success",
+        kind="generate_image",
+        sid="s1",
+        status="succeeded",
+        result=json.dumps({"media": ["a.png"], "count": 1}),
+        extra={"adapter": "qq", "session_type": "gm", "session_id": "g1"},
+    )
+    asyncio.run(plugin._notify_task_finished(record))
+    assert len(bus.events) == 1
+    message = bus.events[0].message
+    assert message.chain[0].text == plugin_module._NOTIFICATION_TRIGGER
+    assert "t-success" not in message.chain[0].text
+
+    req = _Req()
+    req.user_prompt.append(
+        types.SimpleNamespace(
+            content=message.chain[0].text, name="message", persist=True
+        )
+    )
+    asyncio.run(
+        plugin._inject_task_notification(
+            types.SimpleNamespace(messages=[message]), req, None
+        )
+    )
+    assert [prompt.name for prompt in req.user_prompt] == [
+        "message",
+        "aiimg_task_notification",
+        "aiimg_delivery_hint",
+    ]
+    joined = "\n".join(prompt.content for prompt in req.user_prompt)
+    assert joined.count('"task_id"') == 1
+    assert joined.count('"sent_count"') == 1
+
+
+def test_notification_custom_template_is_injected_once_with_short_trigger(
+    plugin_module, tmp_path
+):
+    config = _config()
+    config["section_prompts"]["result_notification_prompt"] = (
+        "Ready {{task_id}} ({{status}})."
+    )
+    plugin = plugin_module.AIImagePlugin(_Ctx(tmp_path), config)
+    bus = _Bus()
+    plugin.ctx.adapter_mgr = _AdapterMgr(_Adapter())
+    plugin.ctx.event_bus = bus
+    record = plugin_module.TaskRecord(
+        task_id="t-custom",
+        kind="generate_image",
+        sid="s1",
+        status="failed",
+        error="HTTP 503",
+        extra={"adapter": "qq", "session_type": "gm", "session_id": "g1"},
+    )
+    asyncio.run(plugin._notify_failure(record))
+    message = bus.events[0].message
+    assert message.chain[0].text == plugin_module._NOTIFICATION_TRIGGER
+    assert "t-custom" not in message.chain[0].text
+
+    req = _Req()
+    req.user_prompt.append(
+        types.SimpleNamespace(
+            content=message.chain[0].text, name="message", persist=True
+        )
+    )
+    asyncio.run(
+        plugin._inject_task_notification(
+            types.SimpleNamespace(messages=[message]), req, None
+        )
+    )
+    assert [prompt.name for prompt in req.user_prompt] == [
+        "message",
+        "aiimg_task_notification",
+        "aiimg_delivery_hint",
+    ]
+    assert req.user_prompt[1].content == "Ready t-custom (failed)."
+    joined = "\n".join(prompt.content for prompt in req.user_prompt)
+    assert joined.count("Ready t-custom (failed).") == 1
+    assert '"task_id"' not in joined
 
 
 def test_notice_marker_is_found_on_the_batch_event(plugin_module, tmp_path):
