@@ -40,7 +40,6 @@ from .compat.kira_runtime import (
     KiraMessageBatchEvent,
     KiraMessageEvent,
     MessageChain,
-    Session,
     User,
     Image,
     Sticker,
@@ -1480,7 +1479,8 @@ class AIImagePlugin(BasePlugin):
         extra = {
             "adapter": self._adapter_name(event),
             "session_type": str(getattr(session, "session_type", "") or ""),
-            "session_id": str(getattr(session, "session_id", "") or ""),
+            # Keep the historical extra key for tasks queued before KiraAI v3.5.1.
+            "session_id": kira_runtime.session_peer_id(session),
         }
         context = getattr(event, "_aiimg_reference_context", None)
         if isinstance(context, dict) and context.get("owner") is getattr(self, "_reference_cache_token", None):
@@ -6783,10 +6783,11 @@ class AIImagePlugin(BasePlugin):
                 timestamp=int(time.time()),
                 supported_elements=supported,
             )
-            event.session = Session(
+            # Extra keys stay stable; the host Session field is peer_id on KiraAI v3.5.1+.
+            event.session = kira_runtime.build_session(
                 adapter_name=adapter_name,
                 session_type=session_type or "dm",
-                session_id=session_id,
+                peer_id=session_id,
             )
             event.message.extra = {
                 marker: record.task_id,

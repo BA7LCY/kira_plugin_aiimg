@@ -400,6 +400,28 @@ async def supported_message_elements(adapter: object) -> list[str]:
     return list(getattr(metadata, "supported_elements", []))
 
 
+_MISSING = object()
+
+
+def session_peer_id(session: Any) -> str:
+    """Read a Session identity without triggering the deprecated alias."""
+    value = getattr(session, "peer_id", _MISSING)
+    if value is _MISSING:
+        value = getattr(session, "session_id", "")
+    return str(value or "")
+
+
+def build_session(*, adapter_name: str, session_type: str, peer_id: str) -> Any:
+    """Construct a Session with the identity keyword supported by the host."""
+    parameters = inspect.signature(Session).parameters
+    identity_field = "peer_id" if "peer_id" in parameters else "session_id"
+    return Session(
+        adapter_name=adapter_name,
+        session_type=session_type,
+        **{identity_field: peer_id},
+    )
+
+
 def current_user_text(event: Any, *, ignored_extra_keys: tuple[str, ...] = ()) -> str:
     """仅读当前最后一条原始 Text；不读引用、通知、历史或工具提示词。"""
     messages = list(getattr(event, "messages", None) or [])
@@ -461,6 +483,8 @@ __all__ = [
     "KiraSessions",
     "KiraPluginConfig",
     "supported_message_elements",
+    "session_peer_id",
+    "build_session",
     "file_elements",
     "current_user_text",
 ]

@@ -1,5 +1,10 @@
 # 更新日志
 
+## v1.2.1
+
+- 兼容 KiraAI v3.5.2：会话标识改为优先读写 `peer_id`，同时兼容旧版 KiraAI 的 `session_id`，最低版本仍为 KiraAI 3.2.1。
+- 任务快照和结果通知保留原有 `session_id` 数据键，升级前已入队的任务也能继续投递通知。
+
 ## v1.2.0
 
 - 新增 Flow 图像工具：新工具 flow_image_tool 可对已有图片做分割（返回框选位置并附标注图）、拆图层（每层存成一张图）、放大（2k/4k/8k），还能生成和读取 SVG 矢量图；结果文件与清单（manifest.json）保存在插件数据的 flow-tools 目录，并随任务完成通知发送。需要在「服务商」页新建「Flow 图像工具」连接，填写 flow2api 的 Base URL 与 API Key。
