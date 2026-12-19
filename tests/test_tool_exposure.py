@@ -319,6 +319,25 @@ async def test_video_still_needs_each_gate_and_an_explicit_request(plugin_module
         assert ("generate_video" in _schemas(req)) is expected
 
 
+async def test_generation_tools_ask_for_one_reply_after_the_tool_returns(request, tmp_path):
+    """真实下发的三个生成工具说明都要求先调用工具、返回后再统一回一句。"""
+    module = request.getfixturevalue("plugin_module")
+    plugin = _plugin(module, tmp_path)
+    plugin._can_use = lambda *_: True
+    plugin._feature_on = lambda key, default=True: True
+    plugin._video_allowed = lambda _: True
+    plugin._has_model_targets = lambda kind: True
+    req = _request(_registered_tools(plugin, module))
+    event = _message_event(module, text="生成一段视频")
+    await plugin._hide_unavailable_tools(event, req)
+    await plugin._prepare_chat_tools(event, req)
+    schemas = _schemas(req)
+    assert {"generate_image", "edit_image", "generate_video"} <= set(schemas)
+    for name in ("generate_image", "edit_image", "generate_video"):
+        assert "别先写接单话术" in schemas[name]["description"], name
+        assert "等返回后再统一回复" in schemas[name]["description"], name
+
+
 async def test_task_notification_keeps_facts_and_current_tools_without_snapshot(plugin_module, tmp_path):
     plugin = _plugin(plugin_module, tmp_path)
     other = _Tool("unrelated", "其他插件", {"properties": {}}, object())
@@ -599,6 +618,8 @@ async def test_tool_results_tell_the_model_to_speak_in_its_own_words(plugin_modu
     accepted = json.loads(plugin._ack_text(_task(size="1024x1024"), "已加入生图队列", None))
     assert accepted["status"] == "accepted"
     assert "用你自己的话" in accepted["next_step"]
+    assert "调用工具前已经说过要做" in accepted["next_step"]
+    assert "别重复确认" in accepted["next_step"]
     denied = json.loads(plugin._denied("generate_image", "白名单"))
     assert denied["status"] == "denied" and "用你自己的话" in denied["next_step"]
     queried = json.loads(

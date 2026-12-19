@@ -16,9 +16,12 @@ _IMAGE_FIELDS = {
 }
 # 枚举值不直观、填错就会坏的字段保留可选值；其余枚举交给服务端校验。
 _ENUM_FIELDS = ("quality", "background", "output_format")
+_SPEAK_AFTER_TOOL = "调用本工具时别先写接单话术，等返回后再统一回复。"
 _IMAGE_DESCRIPTIONS = {
-    "generate_image": "按原话画新图，不补画面；只用本工具，别用同名生图工具。要几张填 count，一次调用内部出，别逐张调。要本人出镜用 edit_image 填 selfie。",
-    "edit_image": "改原图、自拍、点名人物都用这个。要几张填 count，一次调用内部出，别逐张调。不写人物长相，只写要改的动作和场景。",
+    "generate_image": "按原话画新图，不补画面；只用本工具，别用同名生图工具。要几张填 count，一次调用内部出，别逐张调。要本人出镜用 edit_image 填 selfie。"
+                       + _SPEAK_AFTER_TOOL,
+    "edit_image": "改原图、自拍、点名人物都用这个。要几张填 count，一次调用内部出，别逐张调。不写人物长相，只写要改的动作和场景。"
+                  + _SPEAK_AFTER_TOOL,
 }
 _SHORT_FIELDS = {
     "prompt": "照原话写画什么或改什么。",

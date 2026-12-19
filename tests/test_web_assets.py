@@ -215,9 +215,20 @@ def test_studio_materials_paginate_by_sixty_and_preview_is_opt_in():
                      ".st-card-tags", ".st-flag", ".st-preview-switch", ".st-card-preview",
                      ".st-shot-wrap", ".st-shot", ".st-ph", ".st-ref"):
         assert selector + " {" in css, selector
-    # 参考图是整张竖图：预览要完整显示，悬停也不能再放大裁边。
-    assert ".st-shot-wrap.is-ref img {\n  object-fit: contain;\n}" in css
-    assert ".st-card:hover .st-shot-wrap.is-ref img.is-ready {\n  transform: none;\n}" in css
+    # 所有素材缩略图都展示整张图：竖图留边不裁切，悬停时也不放大裁边。
+    assert (
+        ".st-shot img {\n"
+        "  display: block;\n"
+        "  width: 100%;\n"
+        "  height: 100%;\n"
+        "  /* 所有素材都展示整张图：竖图不再盖着裁掉头和脚，悬停也不放大裁边。 */\n"
+        "  object-fit: contain;\n"
+        "  opacity: 0;\n"
+        "  transition: opacity 0.25s ease;\n"
+        "}" in css
+    )
+    assert "object-fit: cover;" not in css
+    assert "transform: scale(1.035);" not in css
     assert ".st-shot-box img {\n  display: block;\n  width: 100%;\n  height: 100%;\n  object-fit: contain;\n}" in css
     assert "border-top-color: var(--cat, var(--line-strong));" in css
 

@@ -455,26 +455,14 @@ html[data-theme="dark"] .st-card:hover {
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
-  opacity: 0;
-  transition: opacity 0.25s ease, transform 0.4s ease;
-}
-
-/* 参考图常常是一整张竖图，盖着裁会把头和脚一起切掉；先让人看清全身。 */
-.st-shot-wrap.is-ref img {
+  /* 所有素材都展示整张图：竖图不再盖着裁掉头和脚，悬停也不放大裁边。 */
   object-fit: contain;
+  opacity: 0;
+  transition: opacity 0.25s ease;
 }
 
 .st-shot img.is-ready {
   opacity: 1;
-}
-
-.st-card:hover .st-shot img.is-ready {
-  transform: scale(1.035);
-}
-
-.st-card:hover .st-shot-wrap.is-ref img.is-ready {
-  transform: none;
 }
 
 .st-ph {
