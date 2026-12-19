@@ -383,14 +383,15 @@ def test_finished_duplicate_allows_a_new_task(plugin_module, tmp_path, monkeypat
 
 
 def test_ack_tells_the_model_to_wait_instead_of_resubmitting(plugin_module, tmp_path):
-    """回执要明确告诉聊天模型已经排队、别再提交。"""
+    """The accepted ack stops resubmission and asks for one in-persona reply."""
     plugin = plugin_module.AIImagePlugin(_Ctx(tmp_path), _config())
     record = plugin_module.TaskRecord(task_id="t1", kind="generate_image", sid="s1", status="queued")
     payload = json.loads(plugin._ack_text(record, "已加入生图队列"))
     assert payload["status"] == "accepted"
     assert payload["task_id"] == "t1"
-    assert "不要再提交" in payload["next_step"]
-    assert "通知" in payload["next_step"]
+    assert "任务已受理" in payload["next_step"]
+    assert "无需重复提交" in payload["next_step"]
+    assert "只输出一个 <msg>" in payload["next_step"]
 
 
 def _model_tool_boundary_plugin(plugin_module, tmp_path, monkeypatch, *, secret="SYNTHETIC_OTHER_CREDENTIAL"):

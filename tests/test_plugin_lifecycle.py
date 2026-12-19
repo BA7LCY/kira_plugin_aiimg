@@ -2056,12 +2056,14 @@ def test_ack_text_is_task_facts_plus_a_wait_hint(plugin_module, tmp_path):
     assert payload["status"] == "accepted"
     assert payload["task_id"] == "t4"
     assert payload["state"] == "queued"
-    # 只给事实加一句「别再提交」，不写聊天句子，也不带可以自由发挥的 instruction 字段。
+    # The ack carries fixed guidance, not a free-form instruction field.
     assert set(payload) == {
         "status", "task_id", "kind", "state", "action", "delivery", "next_step"}
     assert payload["action"] == "generate_image" and payload["delivery"] == "auto"
     assert "instruction" not in payload
-    assert "不要再提交" in payload["next_step"] and "通知" in payload["next_step"]
+    assert "任务已受理" in payload["next_step"]
+    assert "无需重复提交" in payload["next_step"]
+    assert "不要提及任务、排队、提交、生成进度等后台信息" in payload["next_step"]
 
 
 def test_denied_returns_facts_instead_of_a_sentence(plugin_module, tmp_path):

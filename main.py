@@ -203,8 +203,9 @@ _ERROR_MARKER = "_aiimg_task_error"
 _NOTIFICATION_TRIGGER = "[AIIMG_TASK_NOTIFICATION]"
 # 已提交任务等待确认消息的最长时间。
 _ACK_WATCH_TTL = 300.0
-# 接单回执里给聊天模型的一句话：任务已经在跑，别再重复提交。
-_ACK_QUEUED = "已经排上队了，出图后会直接通知你；这条请求不要再提交，也不要再调用生成工具。如果调用工具前已经说过要做，回一次就好，别重复确认。"
+# Successful enqueue reply for the chat model: answer once in persona without
+# mentioning background details. The accepted next_step uses this text verbatim.
+_ACK_QUEUED = "任务已受理，无需重复提交，也不要再次调用生成工具。请根据当前人设和用户的请求，自然地回应一句。不要提及任务、排队、提交、生成进度等后台信息，不要复述工具返回内容。只输出一个 <msg>。如果此前已经回应过，则无需再次回复。"
 _ACK_REUSED = "同一条请求已经有一个任务在处理，出图后会直接通知你；这次没有新建任务，不要再提交。"
 # 拒绝时统一的下一步：模型照着做就不会重复提交，也不会改用别的插件。
 _DENIED_NEXT_STEP = "把原因直接说给用户；这次没有创建任务，不要重复提交相同请求，也不要改用其他插件的生图或视频工具。"
@@ -2108,7 +2109,7 @@ class AIImagePlugin(BasePlugin):
             "kind": record.kind,
             "state": record.status,
             "delivery": "auto",
-            "next_step": _with_speak(_ACK_QUEUED),
+            "next_step": _ACK_QUEUED,
         }
         if record.size:
             payload["size"] = record.size

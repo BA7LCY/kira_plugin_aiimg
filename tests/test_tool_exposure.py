@@ -613,13 +613,20 @@ async def test_progress_hint_stays_out_of_unrelated_turns(plugin_module, tmp_pat
     await plugin._inject_task_progress(event, req)
     assert _progress_hint(req) == ""
 async def test_tool_results_tell_the_model_to_speak_in_its_own_words(plugin_module, tmp_path):
-    """工具结果里的下一步要说人话，否则模型会把 JSON 字段原样念给用户。"""
+    """Accepted replies use the exact prompt; denied and query replies keep their guidance."""
     plugin = _plugin(plugin_module, tmp_path)
-    accepted = json.loads(plugin._ack_text(_task(size="1024x1024"), "已加入生图队列", None))
-    assert accepted["status"] == "accepted"
-    assert "用你自己的话" in accepted["next_step"]
-    assert "调用工具前已经说过要做" in accepted["next_step"]
-    assert "别重复确认" in accepted["next_step"]
+    expected = (
+        "任务已受理，无需重复提交，也不要再次调用生成工具。"
+        "请根据当前人设和用户的请求，自然地回应一句。"
+        "不要提及任务、排队、提交、生成进度等后台信息，不要复述工具返回内容。"
+        "只输出一个 <msg>。如果此前已经回应过，则无需再次回复。"
+    )
+    for kind in ("generate_image", "edit_image", "generate_video"):
+        accepted = json.loads(
+            plugin._ack_text(_task(kind=kind, status="queued", size="1024x1024"), "已加入生图队列", None)
+        )
+        assert accepted["status"] == "accepted"
+        assert accepted["next_step"] == expected
     denied = json.loads(plugin._denied("generate_image", "白名单"))
     assert denied["status"] == "denied" and "用你自己的话" in denied["next_step"]
     queried = json.loads(
