@@ -52,6 +52,7 @@ PARAMETERS_BY_TEMPLATE = {
     "gitee_ai": ("extra_body",),
     "flow_tools": (),
     "agnes_video": ("extra_body", "mode", "seconds", "size", "aspect_ratio"),
+    "flow2api_video": (),
     "tensorart_tams": ("tams", "mode", "seconds", "aspect_ratio"),
 }
 MODEL_PARAMETER_KEYS = frozenset(key for fields in PARAMETERS_BY_TEMPLATE.values() for key in fields)
@@ -63,6 +64,7 @@ _TEMPLATE_FEATURES = {
     "gitee_ai": IMAGE_FEATURES,
     "flow_tools": (),
     "agnes_video": ("generate_video",),
+    "flow2api_video": ("generate_video",),
     "tensorart_tams": FEATURES,
 }
 _BOOL_FIELDS = frozenset({"enable_stream_generate", "enable_stream_edit"})
@@ -386,7 +388,12 @@ def normalize_models(
     check = _scoped_credential_check(provider, credential_check)
     default_size = str(provider.get("default_size") or "").strip()
     features = list(_TEMPLATE_FEATURES.get(template, ()))
-    modes = list(VIDEO_MODES) if template == "tensorart_tams" else (["text"] if "generate_video" in features else [])
+    if template == "tensorart_tams":
+        modes = list(VIDEO_MODES)
+    elif template == "flow2api_video":
+        modes = ["text", "image", "reference"]
+    else:
+        modes = ["text"] if "generate_video" in features else []
     result: list[dict] = []
     seen_models: set[str] = set()
     seen_names: set[str] = set()

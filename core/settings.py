@@ -130,6 +130,11 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
             "max_retries",
             "max_concurrent",
         ),
+        "field_overrides": {
+            "default_size": {
+                "hint": "这是本连接的默认画幅。它只在其他来源都没有指定画幅时生效；Gemini 官方格式请填具体像素尺寸，例如 1024x1024（方图、1K 档）、1152x2048（竖版、2K 档）、756x1344（竖版、1K 档）；系统会把它换算成比例和分辨率档位，实际像素由服务商决定。只写 9:16 或 4K，或写 9:16 2K、3:4 4K 这种“比例 + 档位”组合，在这一栏当前不会按预期生效；要按比例和档位设置，请写在功能链路的画幅里，例如 9:16 2K。",
+            },
+        },
     },
     {
         "key": "gitee_ai",
@@ -199,6 +204,35 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
             "extra_body": {
                 "label": "额外请求体（高级）",
                 "hint": "可配置 seed、first_frame、last_frame、images、audios。Flash 最多 5 张图片和 3 段音频，不支持 videos。",
+            },
+        },
+    },
+    {
+        "key": "flow2api_video",
+        "label": "flow2api 视频",
+        "kind": "video",
+        "summary": "通过 flow2api 的 OpenAI 兼容接口生成视频，支持文生、图生与参考图输入；可选用 SSE 流式或普通 JSON 返回。",
+        "fields": (
+            "base_url",
+            "api_keys",
+            "generate_request_mode",
+            "timeout_seconds",
+            "max_concurrent",
+        ),
+        "field_overrides": {
+            "base_url": {
+                "label": "API 地址",
+                "hint": "填 flow2api 的 OpenAI 兼容根地址，通常到 /v1 这一层，例如 http://127.0.0.1:8000/v1；插件会请求 /v1/chat/completions。",
+                "example": "http://127.0.0.1:8000/v1",
+            },
+            "generate_request_mode": {
+                "label": "视频请求方式",
+                "options": ["stream", "non_stream"],
+                "hint": "stream 使用 SSE 流式返回，non_stream 使用普通 JSON 返回；两种都从最终内容里取视频地址，默认 stream。",
+            },
+            "timeout_seconds": {
+                "label": "视频超时秒数",
+                "hint": "整次视频生成（含响应读取）最多等待多久，默认 1800 秒。",
             },
         },
     },
@@ -1096,6 +1130,8 @@ def provider_defaults(template_key: str) -> dict[str, Any]:
                 "extra_body": {},
             }
         )
+    if template_key == "flow2api_video":
+        values["generate_request_mode"] = "stream"
     for field in template["fields"]:
         meta = {**FIELD_META.get(field, {}), **(overrides.get(field) or {})}
         values.setdefault(field, _default_for_type(meta.get("type", "text")))

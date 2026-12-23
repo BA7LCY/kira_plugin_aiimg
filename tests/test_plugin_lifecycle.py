@@ -748,6 +748,7 @@ async def test_api_config_returns_editable_payload(plugin_module, tmp_path):
         "openai_chat",
         "openai_full_url_images",
         "agnes_video",
+        "flow2api_video",
         "tensorart_tams",
         "gemini_native",
         "gitee_ai",

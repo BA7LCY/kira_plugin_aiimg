@@ -13,6 +13,7 @@ from .logbook import get_logger
 from .net import URLFetchPolicy
 from .providers.agnes_video import AgnesVideoService
 from .providers.base import ImageBackend, ProviderSettings, VideoBackend
+from .providers.flow2api_video import Flow2APIVideoBackend
 from .providers.flow_tools import FlowToolsBackend
 from .providers.gemini_native import GeminiNativeBackend
 from .providers.gitee_ai import GiteeAIBackend
@@ -29,7 +30,7 @@ _IMAGE_TEMPLATES = {
     "openai_images", "openai_chat", "openai_full_url_images", "tensorart_tams",
     "gemini_native", "gitee_ai", "flow_tools",
 }
-_VIDEO_TEMPLATES = {"agnes_video", "tensorart_tams"}
+_VIDEO_TEMPLATES = {"agnes_video", "flow2api_video", "tensorart_tams"}
 
 # 各模板需要的基础字段；模型都在连接的「模型目录」行里，这里不再要求连接级 model。
 REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
@@ -40,6 +41,7 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "gitee_ai": (),
     "flow_tools": ("base_url",),
     "agnes_video": ("base_url", "api_keys"),
+    "flow2api_video": ("base_url", "api_keys"),
     "tensorart_tams": ("base_url", "api_keys"),
 }
 
@@ -336,6 +338,8 @@ class ProviderRegistry:
         if backend is None:
             if settings.template_key == "tensorart_tams":
                 backend = self.get_backend(provider_id)
+            elif settings.template_key == "flow2api_video":
+                backend = Flow2APIVideoBackend(settings, data_dir=self._data_dir)
             else:
                 backend = AgnesVideoService(settings, data_dir=self._data_dir)
             self._video_backends[provider_id] = backend
