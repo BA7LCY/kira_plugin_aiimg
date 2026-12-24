@@ -119,6 +119,35 @@ export function createConfigurationState(ctx) {
       openJsonDraft(hiddenInvalid);
       return false;
     }
+    if (requested.includes("providers")) {
+      const providers = state.config.providers || [];
+      const missingIndex = providers.findIndex((item) => !String(item?.id || "").trim());
+      if (missingIndex >= 0) {
+        state.view = "providers";
+        state.providerTab = "connections";
+        state.selected = "";
+        state.modelSelectionEpoch = (state.modelSelectionEpoch || 0) + 1;
+        render();
+        document.querySelector("[data-provider-id='1']")?.focus();
+        toast("第 " + (missingIndex + 1) + " 个服务商还没有填 ID；填好并确保不重复后才能保存", "error");
+        return false;
+      }
+      const seen = new Set();
+      for (const provider of providers) {
+        const id = String(provider?.id || "").trim();
+        if (seen.has(id)) {
+          state.view = "providers";
+          state.providerTab = "connections";
+          state.selected = id;
+          state.modelSelectionEpoch = (state.modelSelectionEpoch || 0) + 1;
+          render();
+          document.querySelector("[data-provider-id='1']")?.focus();
+          toast("服务商 ID 不能重复：" + id, "error");
+          return false;
+        }
+        seen.add(id);
+      }
+    }
     // 只有这次真的在改链路才逐项核对：只改服务商时，旧链路里暂时失效的项留给服务端保留并提示。
     if (requested.includes("chains")) {
       const chainIssues = chainConfigProblems(state.config.providers || [], state.config.chains || {}, state.features || []);

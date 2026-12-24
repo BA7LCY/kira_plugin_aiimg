@@ -211,10 +211,13 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
         "key": "flow2api_video",
         "label": "flow2api 视频",
         "kind": "video",
-        "summary": "通过 flow2api 的 OpenAI 兼容接口生成视频，支持文生、图生与参考图输入；可选用 SSE 流式或普通 JSON 返回。",
+        "summary": "通过 flow2api 生成视频，支持 Gemini 官方与 OpenAI 兼容两种接口，可文生、图生、首尾帧或参考图；画幅仅 16:9/9:16。连接页可留空设置默认时长（3-15 秒）与画幅，generate_video 传入优先，未传且连接留空时由 flow2api/模型决定；不接受音频文件，Omni 的原生音轨随视频返回。",
         "fields": (
             "base_url",
+            "api_protocol",
             "api_keys",
+            "default_seconds",
+            "default_aspect_ratio",
             "generate_request_mode",
             "timeout_seconds",
             "max_concurrent",
@@ -222,13 +225,28 @@ TEMPLATE_CATALOG: tuple[dict[str, Any], ...] = (
         "field_overrides": {
             "base_url": {
                 "label": "API 地址",
-                "hint": "填 flow2api 的 OpenAI 兼容根地址，通常到 /v1 这一层，例如 http://127.0.0.1:8000/v1；插件会请求 /v1/chat/completions。",
+                "hint": "OpenAI 兼容协议填到 /v1 这一层（如 http://127.0.0.1:8000/v1）；Gemini 官方协议填站点根、/v1beta 或 /models 均可，插件会拼到对应模型的 generateContent/streamGenerateContent 端点。",
                 "example": "http://127.0.0.1:8000/v1",
+            },
+            "api_protocol": {
+                "label": "接口协议",
+                "options": ["openai", "gemini"],
+                "hint": "openai 走 /v1/chat/completions；gemini 走 Gemini 官方 /v1beta/models/{model}:generateContent 或 streamGenerateContent。1.3.0 的旧连接没有该字段时按 openai 处理。",
+            },
+            "default_seconds": {
+                "label": "视频时长(秒)",
+                "hint": "连接级默认时长，可留空；填 3 到 15 的整数（秒）。generate_video 传入 seconds 时以工具参数为准；两者都留空时不发送 durationSeconds，由 flow2api/模型决定。",
+                "example": "6",
+            },
+            "default_aspect_ratio": {
+                "label": "画幅",
+                "hint": "连接级默认画幅，可留空；只能填 16:9 或 9:16。generate_video 传入 aspect_ratio 时以工具参数为准；两者都留空时不发送 aspectRatio，由 flow2api/模型决定。旧连接没有该项时留空。",
+                "example": "9:16",
             },
             "generate_request_mode": {
                 "label": "视频请求方式",
                 "options": ["stream", "non_stream"],
-                "hint": "stream 使用 SSE 流式返回，non_stream 使用普通 JSON 返回；两种都从最终内容里取视频地址，默认 stream。",
+                "hint": "stream 使用 SSE 流式返回，non_stream 使用普通 JSON 返回；Gemini 对应 streamGenerateContent 与 generateContent。默认 stream。",
             },
             "timeout_seconds": {
                 "label": "视频超时秒数",
@@ -318,6 +336,18 @@ FIELD_META: dict[str, dict[str, Any]] = {
         "type": "text",
         "hint": "常见为 16:9、9:16、1:1，按服务商支持的档位填。",
         "example": "16:9",
+    },
+    "default_seconds": {
+        "label": "视频时长(秒)",
+        "type": "text",
+        "hint": "flow2api 视频连接级默认时长，可留空；填 3 到 15 的整数（秒）。工具传入 seconds 时优先，两者都留空时不发送 durationSeconds。",
+        "example": "6",
+    },
+    "default_aspect_ratio": {
+        "label": "画幅",
+        "type": "text",
+        "hint": "flow2api 视频连接级默认画幅，可留空；只能填 16:9 或 9:16。工具传入 aspect_ratio 时优先，两者都留空时不发送 aspectRatio。",
+        "example": "9:16",
     },
     "request_interval_seconds": {
         "label": "请求最短间隔(秒)",
@@ -449,6 +479,12 @@ FIELD_META: dict[str, dict[str, Any]] = {
         "type": "text",
         "hint": "直接填完整的改图接口地址，留空表示这家不改图。",
         "example": "https://api.example.com/v1/images/edits",
+    },
+    "api_protocol": {
+        "label": "接口协议",
+        "type": "select",
+        "options": ["openai", "gemini"],
+        "hint": "OpenAI 兼容接口或 Gemini 官方接口；默认 openai。",
     },
     "generate_request_mode": {
         "label": "文生图请求模式",
@@ -1132,6 +1168,9 @@ def provider_defaults(template_key: str) -> dict[str, Any]:
         )
     if template_key == "flow2api_video":
         values["generate_request_mode"] = "stream"
+        values["api_protocol"] = "openai"
+        values["default_seconds"] = ""
+        values["default_aspect_ratio"] = ""
     for field in template["fields"]:
         meta = {**FIELD_META.get(field, {}), **(overrides.get(field) or {})}
         values.setdefault(field, _default_for_type(meta.get("type", "text")))
@@ -1258,6 +1297,47 @@ def _normalize_provider_transport(raw: Any, index: int) -> dict[str, Any]:
         if not isinstance(value, str):
             raise ValueError(f"服务商「{provider_id}」的{field_label(field)}需要填文字")
         result[field] = value.strip()
+
+    if template_key == "flow2api_video":
+        protocol = raw.get("api_protocol")
+        if protocol is None:
+            protocol = "openai"
+        if not isinstance(protocol, str):
+            raise ValueError(f"服务商「{provider_id}」的接口协议需要填文字")
+        protocol = protocol.strip().lower() or "openai"
+        if protocol not in {"openai", "gemini"}:
+            raise ValueError(
+                f"服务商「{provider_id}」的接口协议只能是 openai 或 gemini"
+            )
+        result["api_protocol"] = protocol
+
+        # 连接级时长和画幅只对 flow2api 视频生效；留空表示不发送该字段。
+        for field in ("default_seconds", "default_aspect_ratio"):
+            value = raw.get(field)
+            if value is None:
+                value = ""
+            if not isinstance(value, str):
+                raise ValueError(f"服务商「{provider_id}」的{field_label(field)}需要填文字")
+            result[field] = value.strip()
+
+        seconds_text = result["default_seconds"]
+        if seconds_text:
+            if not (seconds_text.isascii() and seconds_text.isdigit()):
+                raise ValueError(
+                    f"服务商「{provider_id}」的{field_label('default_seconds')}请填 3 到 15 的整数（秒）"
+                )
+            seconds_value = int(seconds_text)
+            if not 3 <= seconds_value <= 15:
+                raise ValueError(
+                    f"服务商「{provider_id}」的{field_label('default_seconds')}要在 3 到 15 秒之间"
+                )
+            result["default_seconds"] = str(seconds_value)
+
+        aspect_text = result["default_aspect_ratio"]
+        if aspect_text and aspect_text not in {"16:9", "9:16"}:
+            raise ValueError(
+                f"服务商「{provider_id}」的{field_label('default_aspect_ratio')}只能是 16:9 或 9:16"
+            )
 
     if template_key == "tensorart_tams":
         app_id = result.get("balance_app_id", "")

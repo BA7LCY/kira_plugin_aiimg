@@ -44,7 +44,7 @@ def _export_declaration(plugin):
 
 
 @pytest.fixture()
-def bound_export(plugin_module, tmp_path, monkeypatch):
+def bound_export(plugin_module, tmp_path, monkeypatch):  # noqa: F811
     binding_path = HOST_ROOT / "webui" / "plugin_bindings.py"
     auth_path = HOST_ROOT / "webui" / "routes" / "auth.py"
     if not binding_path.is_file() or not auth_path.is_file():
@@ -86,6 +86,13 @@ def bound_export(plugin_module, tmp_path, monkeypatch):
     pages_module = types.ModuleType("core.plugin.pages")
     pages_module.PluginPage = object
     pages_module.PluginPageSource = object
+    components_module = types.ModuleType("core.plugin.components")
+
+    def resolve_component_callback(instance, func):
+        name = getattr(func, "__name__", "")
+        return getattr(instance, name, func) if instance is not None and name else func
+
+    components_module.resolve_component_callback = resolve_component_callback
     paths_module = types.ModuleType("core.utils.path_utils")
     paths_module.is_within_directory = lambda path, root: Path(path).resolve().is_relative_to(
         Path(root).resolve()
@@ -97,6 +104,7 @@ def bound_export(plugin_module, tmp_path, monkeypatch):
     for name, module in (
         ("core.logging_manager", logging_module),
         ("core.plugin.pages", pages_module),
+        ("core.plugin.components", components_module),
         ("core.utils.path_utils", paths_module),
         ("webui.routes.auth", auth_module),
     ):

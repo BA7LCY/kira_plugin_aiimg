@@ -70,7 +70,12 @@ from .core.image_format import image_dimensions, validate_image_bytes
 from .core.image_params import build_image_params
 from .core.memory import ImageMemory
 from .core.logbook import clip
-from .core.net import URLFetchPolicy, ensure_url_allowed, origin, trusted_origins_from_config
+from .core.net import (
+    URLFetchPolicy,
+    ensure_url_allowed,
+    origin,
+    trusted_origins_from_config,
+)
 from .core.output_spec import (
     OutputIntent,
     format_output_intent,
@@ -196,6 +201,7 @@ RETRY_VIDEO_KINDS = ("generate_video",)
 # 摄影棚导入不再设插件级大小上限：NAI 的整库导出可能很大，用户要求照单全收。
 _VIDEO_RATIOS = ("21:9", "16:9", "4:3", "1:1", "3:4", "9:16")
 _VIDEO_SECONDS = (4, 12)
+_FLOW2API_VIDEO_SECONDS = (3, 15)
 
 _NOTIFY_MARKER = "_aiimg_task"
 _ERROR_MARKER = "_aiimg_task_error"
@@ -742,6 +748,8 @@ class AIImagePlugin(BasePlugin):
             value = origin(str(line).strip())
             if value:
                 trusted_result.add(value)
+        # 旧的 fake_ip_* 字段不再读取；结果遇到 fakeIP 或内网地址时，
+        # 只由结果地址白名单和“允许内网结果地址”开关决定是否放行。
         return URLFetchPolicy(
             trusted_origins=trusted_origins_from_config(self._provider_config()),
             trusted_result_origins=frozenset(trusted_result),
@@ -1498,8 +1506,8 @@ class AIImagePlugin(BasePlugin):
         keys = (
             "explicit", "chain_items", "model_context_hash", "image_params", "prompts",
             "seconds", "mode", "aspect_ratio", "input_image", "last_frame", "audio", "reference_video",
-            "preset", "preset_text", "people", "references", "reference_notes", "selfie",
-            "reference_images", "reference_roles", "base_index", "identity_slots", "people_slots",
+            "preset", "preset_text", "people", "references", "reference_notes", "selfie", "selfie_direct",
+            "reference_images", "video_reference_input", "reference_roles", "base_index", "identity_slots", "people_slots",
             "studio_images", "model_selection", "retry_of",
         )
         return json.dumps({key: extra[key] for key in keys if key in extra}, ensure_ascii=False, sort_keys=True, default=str)
@@ -3355,7 +3363,8 @@ class AIImagePlugin(BasePlugin):
     @register.tool(
         name="generate_video",
         description=(
-            "生成 AI 视频，支持文生视频和图片关键帧；别用其他同名工具。"
+            "生成 AI 视频，支持文生视频、自拍本人出镜、图片关键帧、首尾帧和参考图；别用其他同名工具。"
+            "要你本人出镜或自拍视频时传 selfie=true，普通视频别传。"
             "调用本工具时别先写接单话术，等返回后再统一回复。"
         ),
         params={
@@ -3364,11 +3373,13 @@ class AIImagePlugin(BasePlugin):
                 "prompt": {"type": "string", "description": "画面描述，照用户原话"},
                 "retry_last": {"type": "boolean", "description": "重做上次视频，可加 feedback"},
                 "feedback": {"type": "string", "description": "修改意见"},
-                "image": {"type": "string", "description": "首帧图：留空用引用图或当前消息图；latest 或图片编号"},
+                "image": {"type": "string", "description": "首帧图/首张参考图：留空用引用图或当前消息图；latest 或图片编号"},
+                "images": {"type": "array", "items": {"type": "string"}, "maxItems": 3, "description": "参考图（最多 3 张）：图片编号、latest 或路径；仅 flow2api 视频连接支持参考图模式，与 last_frame 不能同时用"},
+                "selfie": {"type": "boolean", "description": "用户要你本人出镜、自拍视频时传 true：默认直接把当前人设参考图作为视频首帧；设置里关闭“自拍视频直接用人设图”后，改为先用当前人设参考图生成自拍开场帧，再拿这张图生成视频。普通文生视频留空/false。不能和 image、images、last_frame、audio、reference_video 或 text/keyframe/reference 模式同时用"},
                 "provider": {"type": "string", "description": "用户点名的连接 ID；没点名留空"},
                 "model": {"type": "string", "description": "用户点名的别名或模型 ID；只有用户本轮原话点名才填，没点名留空，不沿用上次"},
                 "strict": {"type": "boolean", "description": "用户明确只用时才填 true；不填为普通优先"},
-                "seconds": {"type": "string", "description": "时长秒数，4 到 12"},
+                "seconds": {"type": "string", "description": "时长秒数：普通视频 4 到 12；flow2api 视频 3 到 15"},
                 "aspect_ratio": {"type": "string", "description": "画幅比例，如 16:9"},
                 "mode": {"type": "string", "description": "auto/text/image/keyframe/reference"},
                 "last_frame": {"type": "string", "description": "尾帧：latest 或编号"},
@@ -3398,6 +3409,8 @@ class AIImagePlugin(BasePlugin):
         reference_video: str = "",
         model: str = "",
         strict: bool | None = None,
+        images: list[str] | None = None,
+        selfie: bool = False,
     ) -> str:
         if not self._ready or not self._gallery or self._store is None:
             return self._denied("generate_video", "插件未就绪")
@@ -3431,17 +3444,20 @@ class AIImagePlugin(BasePlugin):
             mode = str(mode or "").strip() or reused["mode"]
             reference_video = str(reference_video or "").strip() or reused.get("reference_video", "")
         seconds_text = str(seconds or "").strip()
+        flow2api_seconds = False
         if seconds_text:
             if not seconds_text.isdigit():
                 return self._denied(
                     "generate_video", "seconds 要填整数秒数，比如 5；不要带单位或小数。",
                 )
             seconds_int = int(seconds_text)
-            if not (_VIDEO_SECONDS[0] <= seconds_int <= _VIDEO_SECONDS[1]):
+            if not (_FLOW2API_VIDEO_SECONDS[0] <= seconds_int <= _FLOW2API_VIDEO_SECONDS[1]):
                 return self._denied(
                     "generate_video",
-                    f"seconds 只能是 {_VIDEO_SECONDS[0]} 到 {_VIDEO_SECONDS[1]} 秒之间的整数。",
+                    "seconds 只能是 4 到 12 秒；flow2api 视频连接支持 "
+                    f"{_FLOW2API_VIDEO_SECONDS[0]} 到 {_FLOW2API_VIDEO_SECONDS[1]} 秒之间的整数。",
                 )
+            flow2api_seconds = not (_VIDEO_SECONDS[0] <= seconds_int <= _VIDEO_SECONDS[1])
             seconds_text = str(seconds_int)
         ratio = str(aspect_ratio or "").strip()
         if ratio and ratio not in _VIDEO_RATIOS:
@@ -3453,7 +3469,41 @@ class AIImagePlugin(BasePlugin):
             return self._denied(
                 "generate_video", "mode 只能是 auto、text、image、keyframe、reference 之一。",
             )
+        if selfie is None:
+            selfie = False
+        if not isinstance(selfie, bool):
+            return self._denied("generate_video", "selfie 只能填 true 或 false")
+        if images is None:
+            reference_specs: list[str] = []
+        elif isinstance(images, (list, tuple)):
+            reference_specs = [str(item).strip() for item in images if str(item).strip()]
+        else:
+            return self._denied("generate_video", "images 要填参考图列表，最多 3 张")
         reference_id = str(reference_video or "").strip()
+        explicit_image = str(image or "").strip()
+        if selfie:
+            if explicit_image or reference_specs or str(last_frame or "").strip() or str(audio or "").strip() or reference_id:
+                return self._denied(
+                    "generate_video",
+                    "selfie=true 只使用当前人设参考图，不能再同时传 image、images、last_frame、audio 或 reference_video。",
+                )
+            if mode_text in {"text", "keyframe", "reference"}:
+                return self._denied(
+                    "generate_video",
+                    "selfie=true 只使用当前人设参考图，mode 请留空、填 auto 或 image，不能使用 text、keyframe、reference。",
+                )
+        if reference_specs:
+            if len(reference_specs) > 3:
+                return self._denied("generate_video", "images 最多 3 张参考图")
+            if str(last_frame or "").strip():
+                return self._denied(
+                    "generate_video",
+                    "images 参考图不能和 last_frame 尾帧同时使用；首尾帧请只用 image 和 last_frame",
+                )
+            if mode_text in {"text", "image", "keyframe"}:
+                return self._denied(
+                    "generate_video", "images 参考图只能用于 reference 模式或留空（auto）"
+                )
         if reference_id:
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", reference_id):
                 return self._denied("generate_video", "视频参考需为已有 TAMS 资源 ID，不是 URL 或本地路径")
@@ -3461,28 +3511,70 @@ class AIImagePlugin(BasePlugin):
                 return self._denied("generate_video", "text 模式不能带视频参考")
             if str(audio or "").strip():
                 return self._denied("generate_video", "TAMS 没有已公开的音频输入接口")
+            if reference_specs:
+                return self._denied(
+                    "generate_video",
+                    "images 参考图仅支持 flow2api 视频连接，不能和 TAMS 视频参考同时使用",
+                )
+        if reference_specs:
+            mode_text = "reference"
+        selfie_direct = bool(selfie) and self._feature_on("selfie_video_direct", default=True)
+        persona_reference: Path | None = None
+        if selfie:
+            persona_reference = await self._persona_reference()
+            if persona_reference is None:
+                return self._denied(
+                    "generate_video",
+                    "当前人设没有可用参考图，无法生成你本人出镜的自拍视频；请先配置人设参考照片，或关闭 selfie 改用普通视频。",
+                )
         input_path = ""
-        explicit_image = str(image or "").strip()
+        reference_paths: list[Path] = []
         try:
-            if explicit_image:
+            if selfie_direct:
+                # Use the current persona image directly as the first frame.
+                input_path = str(persona_reference)
+            elif explicit_image:
                 resolved_image = await self._resolve_input_image(event, explicit_image)
                 if resolved_image is None:
                     return self._denied("generate_video", "指定的输入图片不存在或不可用，本次不会退回纯文生视频")
                 input_path = str(resolved_image)
-            elif mode_text != "text":
-                # 请求附带的照片是直接可用的关键帧。
+            elif mode_text != "text" and not reference_specs and not selfie:
+                # 请求附带的照片是直接可用的关键帧；selfie 只用当前人设图。
                 attached = await self._first_attached_image(event)
                 input_path = str(attached or "")
+            reference_candidates: list[Path] = []
+            for reference in reference_specs:
+                resolved_reference = await self._resolve_input_image(event, reference)
+                if resolved_reference is None:
+                    return self._denied(
+                        "generate_video", f"参考图不存在或不可用：{reference}；本次不会忽略它生成"
+                    )
+                reference_candidates.append(resolved_reference)
+            candidates: list[tuple[Path, str]] = []
             if input_path:
-                base = Path(input_path)
+                candidates.append((Path(input_path), "base"))
+            candidates.extend((candidate, "base") for candidate in reference_candidates)
+            if candidates:
+                required = [candidate for candidate, _ in candidates]
                 kept, notes = await self._plan_references(
-                    event, [(base, "base")], required_paths=[base]
+                    event, candidates, required_paths=required
                 )
                 if not kept:
-                    return self._denied("generate_video", "关键帧图不可用，本次不会发起生成")
+                    return self._denied("generate_video", "视频参考图不可用，本次不会发起生成")
+                label = "参考图" if reference_specs else "关键帧"
                 for note in notes:
-                    logger.info("[aiimg] 视频关键帧：%s", note)
-                input_path = str(kept[0][0])
+                    logger.info("[aiimg] 视频%s：%s", label, note)
+                unique_paths = [candidate for candidate, _ in kept]
+                if reference_specs:
+                    if len(unique_paths) > 3:
+                        return self._denied(
+                            "generate_video",
+                            "flow2api 视频最多支持 3 张参考图（image 首帧与 images 合计）",
+                        )
+                    input_path = str(unique_paths[0])
+                    reference_paths = unique_paths[1:]
+                else:
+                    input_path = str(unique_paths[0])
         except ValueError as exc:
             return self._denied("generate_video", str(exc))
         last_path = ""
@@ -3513,8 +3605,13 @@ class AIImagePlugin(BasePlugin):
             if self._data_dir is None or not resolved.is_relative_to(self._data_dir):
                 return self._denied("generate_video", "音频只能放在插件数据目录")
             audio_path = str(resolved)
+        if selfie and not selfie_direct and not self._selfie_chain():
+            return self._denied(
+                "generate_video",
+                "当前没有可用的自拍图片链路，selfie 视频要先按提示词生成自拍开场帧；请先配置支持图片输入的生图/自拍模型、在设置里打开“自拍视频直接用人设图”，或关闭 selfie 改用普通视频。",
+            )
         inferred_mode = mode_text if mode_text in models_mod.VIDEO_MODES else ""
-        inferred_mode = "reference" if reference_id or audio_path or mode_text == "reference" else "keyframe" if last_path else "image" if input_path else inferred_mode
+        inferred_mode = "image" if selfie else "reference" if reference_specs or reference_id or audio_path or mode_text == "reference" else "keyframe" if last_path else "image" if input_path else inferred_mode
         # 只有 reference_id 增加 TAMS 资源限制，其他输入仍按原模式与功能准入。
         resource_requirements = {"require_tams_resource": True} if reference_id else {}
         try:
@@ -3522,17 +3619,43 @@ class AIImagePlugin(BasePlugin):
                 event, provider=provider, model=model, strict=strict, frozen_model_plan=frozen_model_plan,
                 allow_unnamed_model=bool(frozen_model_plan),
             )
+        except ValueError as exc:
+            return self._denied("generate_video", str(exc))
+        try:
             chain = self._choose_task_model_chain(
                 "generate_video", chain, provider=provider, model=model, strict=strict,
                 video_mode=inferred_mode, frozen_plan=frozen_model_plan, **resource_requirements,
             )
         except ValueError as exc:
+            if selfie:
+                return self._denied(
+                    "generate_video",
+                    f"selfie 视频需要支持图片输入的视频模型，当前选择不可用：{exc}；请换支持图片生视频的模型/连接，或关闭 selfie 改用普通视频。",
+                )
             return self._denied("generate_video", str(exc))
         if reference_id:
             tams_ids = {row["id"] for row in self._registry.list_settings() if row.get("template_key") == "tensorart_tams"}
             chain = [item for item in chain if item.provider_id in tams_ids]
             if not chain:
                 return self._denied("generate_video", "视频参考资源 ID 仅支持 TAMS；没有可用的 TAMS 模型目标")
+        if reference_specs or flow2api_seconds:
+            flow2api_ids = {row["id"] for row in self._registry.list_settings() if row.get("template_key") == "flow2api_video"}
+            chain = [item for item in chain if item.provider_id in flow2api_ids]
+            if not chain:
+                requirements = []
+                if reference_specs:
+                    requirements.append("多张参考图")
+                if flow2api_seconds:
+                    requirements.append(f"{seconds_text} 秒时长")
+                return self._denied(
+                    "generate_video",
+                    f"{'和'.join(requirements)}仅支持 flow2api 视频连接；没有可用的 flow2api 模型目标",
+                )
+        if selfie and not chain:
+            return self._denied(
+                "generate_video",
+                "selfie 视频需要支持图片输入的视频模型，当前没有可用链路；请先配置支持图片输入的视频模型，或关闭 selfie 改用普通视频。",
+            )
         if not chain:
             return self._denied("generate_video", "没有可用视频链路；请配置链路或明确点名支持此模式的模型")
         caller_prompt = str(prompt or "")
@@ -3540,7 +3663,7 @@ class AIImagePlugin(BasePlugin):
         studio_block, studio_trace, studio_images = "", [], []
         if not retry_last:
             video_text = self._turn_text(event) or caller_prompt
-            video_cast = ["self"] if "自拍" in str(video_text or "") else []
+            video_cast = ["self"] if selfie or "自拍" in str(video_text or "") else []
             studio_block, studio_trace, studio_images = self._studio_block(
                 str(video_text or ""), video_cast, look
             )
@@ -3557,6 +3680,13 @@ class AIImagePlugin(BasePlugin):
             chain_items=[self._chain_item_dict(item) for item in chain],
         )
         self._attach_model_plan(extra, chain, provider=provider, model=model, strict=strict)
+        if reference_paths:
+            extra["reference_images"] = [str(candidate) for candidate in reference_paths]
+        if reference_specs:
+            extra["video_reference_input"] = True
+        if selfie:
+            extra["selfie"] = True
+            extra["selfie_direct"] = selfie_direct
         if reference_id:
             extra["reference_video"] = reference_id
         if studio_trace:
@@ -5714,6 +5844,62 @@ class AIImagePlugin(BasePlugin):
         )
         return media[0]
 
+    async def _selfie_video_opening_frame(
+        self, record: TaskRecord, *, execution: tuple[str, str, int] | None = None
+    ) -> str:
+        """selfie 视频只用当前人设图生成开场帧；失败就停，不退成纯文字或旧图。"""
+        execution = execution or self._execution_token(record)
+        self._assert_execution(execution)
+        plan = await self._selfie_reference_plan()
+        self._assert_execution(execution)
+        plan = self._video_studio_plan(record, plan)
+        chain = self._selfie_chain()
+        if not plan:
+            raise StopProviderChain(
+                "当前人设没有可用参考图，无法生成自拍开场帧；不会退回纯文字视频。"
+            )
+        if not chain:
+            raise StopProviderChain(
+                "当前没有可用的自拍图片链路，无法生成自拍开场帧；不会退回纯文字视频。"
+            )
+        sub = TaskRecord(
+            task_id=f"{record.task_id}-frame",
+            kind="generate_selfie",
+            sid=record.sid,
+            user_id=record.user_id,
+            prompt=f"{record.prompt}，自拍开场画面",
+            provider=chain[0].provider_id,
+            chain=[item.provider_id for item in chain],
+            size="",
+            extra={
+                "reference_images": [str(path.resolve()) for path, _role in plan],
+                "reference_roles": [role for _path, role in plan],
+                "chain_items": [self._chain_item_dict(item) for item in chain],
+                "session_type": record.session_type,
+            },
+        )
+        try:
+            result = await self._run_selfie(sub, execution=execution)
+            self._assert_execution(execution)
+        except StopProviderChain:
+            raise
+        except Exception as exc:
+            logger.warning("[aiimg] 视频任务 %s 自拍开场帧生成失败：%s", record.task_id, exc)
+            raise StopProviderChain(
+                f"自拍开场帧生成失败，不会退回纯文字视频：{exc}"
+            ) from exc
+        media = [str(item) for item in (result.get("media") or []) if item]
+        if not media or not Path(media[0]).is_file():
+            raise StopProviderChain(
+                "自拍开场帧没有生成可用图片，不会退回纯文字视频；请检查自拍模型后重试。"
+            )
+        logger.info(
+            "[aiimg] 视频任务 %s 用当前人设生成了自拍开场帧：%s",
+            record.task_id,
+            Path(media[0]).name,
+        )
+        return media[0]
+
     def _video_studio_plan(
         self, record: TaskRecord, plan: list[tuple[Path, str]]
     ) -> list[tuple[Path, str]]:
@@ -5761,6 +5947,12 @@ class AIImagePlugin(BasePlugin):
             chain_items = [item for item in chain_items if item["provider"] in tams_ids]
             if not chain_items:
                 raise StopProviderChain("视频参考资源 ID 没有可用的 TAMS 服务商，不会忽略参考生成")
+        reference_images = [str(candidate) for candidate in (record.extra.get("reference_images") or []) if str(candidate)]
+        if reference_images:
+            flow2api_ids = {item["id"] for item in self._registry.list_settings() if item.get("template_key") == "flow2api_video"}
+            chain_items = [item for item in chain_items if item["provider"] in flow2api_ids]
+            if not chain_items:
+                raise StopProviderChain("多张参考图仅支持 flow2api 视频连接，不会忽略参考图生成")
         # 在生成任何静帧之前，校验每个已冻结的点名目标。
         prepared_options = [self._model_options_from_item(item, "generate_video") for item in chain_items]
         source_path = str(record.extra.get("input_image") or "")
@@ -5770,17 +5962,34 @@ class AIImagePlugin(BasePlugin):
             path = str(record.extra.get(field) or "")
             if path and not Path(path).is_file():
                 raise StopProviderChain(f"视频{label}文件已不存在，不会忽略输入生成")
+        for reference_path in reference_images:
+            if not Path(reference_path).is_file():
+                raise StopProviderChain("视频参考图已不存在，不会忽略参考图生成")
         allow_opening = True
         raw_mode = str(record.extra.get("mode") or "")
+        preserve_reference_input = bool(record.extra.get("video_reference_input"))
+        selfie_video = bool(record.extra.get("selfie"))
+        # Older queued tasks lack selfie_direct and keep the opening-frame flow.
+        selfie_direct = bool(selfie_video and record.extra.get("selfie_direct", False))
         first_usable = None
-        mode_error = "这个模型不支持本次视频输入或默认模式"
+        mode_error = (
+            "所选视频模型不支持图片输入，无法生成 selfie 视频；不会退回纯文字视频"
+            if selfie_video else "这个模型不支持本次视频输入或默认模式"
+        )
         for candidate_index, options in enumerate(prepared_options):
             if options is None:
+                if selfie_video:
+                    continue
                 first_usable = candidate_index
                 break
             hinted = raw_mode or str((options.get("parameters") or {}).get("mode") or "auto")
             can_open = not source_path and not record.extra.get("last_frame") and not record.extra.get("audio") and not reference_id and hinted != "text"
-            if can_open and hinted == "auto" and "image" not in options["video_modes"] and "text" in options["video_modes"]:
+            if selfie_video:
+                if "image" not in options.get("video_modes", []):
+                    continue
+                hinted = "image"
+                can_open = not source_path and not record.extra.get("last_frame") and not record.extra.get("audio") and not reference_id
+            elif can_open and hinted == "auto" and "image" not in options["video_modes"] and "text" in options["video_modes"]:
                 hinted, can_open = "text", False
             try:
                 resolve_preset_video_mode(
@@ -5799,7 +6008,18 @@ class AIImagePlugin(BasePlugin):
         if first_usable is None:
             raise StopProviderChain(mode_error)
         chain_items = chain_items[first_usable:]
-        if source_path and Path(source_path).exists():
+        if selfie_video:
+            if selfie_direct:
+                if not source_path:
+                    raise StopProviderChain("自拍视频缺少当前人设首帧，不会退回纯文字视频")
+            else:
+                source_path = await self._selfie_video_opening_frame(record, execution=execution)
+                self._assert_execution(execution)
+                if not source_path:
+                    raise StopProviderChain("自拍开场帧没有生成成功，不会退回纯文字视频")
+                record.extra["input_image"] = source_path
+                self._patch_execution(record, execution, extra=record.extra)
+        elif source_path and Path(source_path).exists() and not preserve_reference_input:
             logger.info("[aiimg] 视频任务 %s 先把参考图转成开场帧：%s", record.task_id, Path(source_path).name)
             frame = await self._render_video_frame(record, Path(source_path), execution=execution)
             self._assert_execution(execution)
@@ -5809,7 +6029,7 @@ class AIImagePlugin(BasePlugin):
                 logger.info("[aiimg] 视频任务 %s 开场帧就绪：%s", record.task_id, Path(frame).name)
             else:
                 logger.info("[aiimg] 视频任务 %s 没有开场帧，直接用参考图", record.task_id)
-        if not source_path and allow_opening:
+        if not selfie_video and not source_path and allow_opening and not preserve_reference_input:
             source_path = await self._video_opening_frame(record, execution=execution)
             self._assert_execution(execution)
             if source_path:
@@ -5831,6 +6051,9 @@ class AIImagePlugin(BasePlugin):
             path = str(record.extra.get(field) or "")
             if path and not Path(path).is_file():
                 raise StopProviderChain(f"视频{label}文件已不存在，不会忽略输入生成")
+        for reference_path in reference_images:
+            if not Path(reference_path).is_file():
+                raise StopProviderChain("视频参考图已不存在，不会忽略参考图生成")
         for index, item in enumerate(chain_items):
             self._assert_execution(execution)
             provider_id = item["provider"]
@@ -5856,6 +6079,7 @@ class AIImagePlugin(BasePlugin):
                 model_options = self._model_options_from_item(item, "generate_video")
                 input_path = record.extra.get("input_image") or ""
                 images = [Path(input_path)] if input_path else []
+                images.extend(Path(candidate) for candidate in reference_images)
                 last_frame_path = str(record.extra.get("last_frame") or "")
                 last_frame_file = (
                     Path(last_frame_path)
@@ -5869,6 +6093,10 @@ class AIImagePlugin(BasePlugin):
                     else None
                 )
                 requested_mode = str(record.extra.get("mode") or "")
+                if selfie_video:
+                    requested_mode = "image"
+                elif reference_images and requested_mode in {"", "auto"}:
+                    requested_mode = "reference"
                 if model_options is not None:
                     try:
                         resolve_preset_video_mode(

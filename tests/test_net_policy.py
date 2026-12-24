@@ -17,6 +17,7 @@ from core.net import (
 PUBLIC = "93.184.216.34"
 PRIVATE = "10.1.2.3"
 LOOPBACK = "127.0.0.1"
+FAKE_IP = "198.18.0.42"
 
 
 @pytest.fixture()
@@ -45,6 +46,29 @@ async def test_private_result_url_is_rejected_by_default(fake_dns):
         await ensure_url_allowed("https://files.internal/a.png", URLFetchPolicy())
 
 
+def test_url_fetch_policy_has_no_fake_ip_options():
+    names = set(URLFetchPolicy.__dataclass_fields__)
+    assert not {"fake_ip_compat", "fake_ip_cidrs", "fake_ip_doh_urls"} & names
+    with pytest.raises(TypeError):
+        URLFetchPolicy(fake_ip_compat=True)  # type: ignore[call-arg]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("address", [FAKE_IP, "198.19.255.254", "::ffff:198.18.0.42"])
+async def test_fake_ip_result_url_is_rejected_by_default(fake_dns, address):
+    fake_dns(address)
+    with pytest.raises(ValueError, match="内网"):
+        await ensure_url_allowed(
+            "https://flow-content.google/video/result.mp4", URLFetchPolicy()
+        )
+
+
+@pytest.mark.asyncio
+async def test_literal_fake_ip_result_url_is_rejected():
+    with pytest.raises(ValueError, match="内网"):
+        await ensure_url_allowed("http://198.18.0.42/video/result.mp4", URLFetchPolicy())
+
+
 @pytest.mark.asyncio
 async def test_trusted_result_origin_still_needs_the_switch(fake_dns):
     fake_dns(PRIVATE)
@@ -66,11 +90,39 @@ async def test_trusted_result_origin_with_switch_allows_private(fake_dns):
 
 
 @pytest.mark.asyncio
+async def test_trusted_result_origin_with_switch_allows_fake_ip(fake_dns):
+    fake_dns(FAKE_IP)
+    policy = URLFetchPolicy(
+        trusted_result_origins=frozenset({"https://flow-content.google"}),
+        allow_private_result_origins=True,
+    )
+    await ensure_url_allowed("https://flow-content.google/video/result.mp4", policy)
+
+
+@pytest.mark.asyncio
+async def test_trusted_result_origin_without_switch_rejects_fake_ip(fake_dns):
+    fake_dns(FAKE_IP)
+    policy = URLFetchPolicy(
+        trusted_result_origins=frozenset({"https://flow-content.google"}),
+    )
+    with pytest.raises(ValueError, match="内网"):
+        await ensure_url_allowed("https://flow-content.google/video/result.mp4", policy)
+
+
+@pytest.mark.asyncio
 async def test_switch_alone_does_not_open_untracked_hosts(fake_dns):
     fake_dns(LOOPBACK)
     policy = URLFetchPolicy(allow_private_result_origins=True)
     with pytest.raises(ValueError, match="内网"):
         await ensure_url_allowed("https://other.internal/a.png", policy)
+
+
+@pytest.mark.asyncio
+async def test_switch_alone_does_not_open_unlisted_fake_ip(fake_dns):
+    fake_dns(FAKE_IP)
+    policy = URLFetchPolicy(allow_private_result_origins=True)
+    with pytest.raises(ValueError, match="内网"):
+        await ensure_url_allowed("https://flow-content.google/video/result.mp4", policy)
 
 
 @pytest.mark.asyncio
@@ -132,6 +184,32 @@ async def test_peer_check_blocks_a_rebound_host():
             "https://cdn.example.com/a.png",
             URLFetchPolicy(),
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer", [FAKE_IP, "198.19.1.1", "::ffff:198.18.0.42"])
+async def test_peer_check_blocks_fake_ip_peer(peer):
+    with pytest.raises(ValueError, match="实际连接到内网"):
+        await ensure_peer_allowed(
+            _Response((peer, 443)),
+            "https://flow-content.google/video/result.mp4",
+            URLFetchPolicy(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_peer_check_whitelisted_fake_ip_needs_the_switch():
+    url = "https://flow-content.google/video/result.mp4"
+    without_switch = URLFetchPolicy(
+        trusted_result_origins=frozenset({"https://flow-content.google"}),
+    )
+    with pytest.raises(ValueError, match="实际连接到内网"):
+        await ensure_peer_allowed(_Response((FAKE_IP, 443)), url, without_switch)
+    with_switch = URLFetchPolicy(
+        trusted_result_origins=frozenset({"https://flow-content.google"}),
+        allow_private_result_origins=True,
+    )
+    await ensure_peer_allowed(_Response((FAKE_IP, 443)), url, with_switch)
 
 
 @pytest.mark.asyncio

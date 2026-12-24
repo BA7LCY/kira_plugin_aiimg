@@ -13,7 +13,7 @@ from typing import get_type_hints
 
 import pytest
 
-from test_plugin_lifecycle import PNG_1PX, _ready_plugin, plugin_module
+from test_plugin_lifecycle import PNG_1PX, _ready_plugin, plugin_module  # noqa: F401
 
 
 pytestmark = pytest.mark.asyncio
@@ -27,7 +27,7 @@ def _routes(plugin):
             if hasattr(func, "_test_api_spec")]
 
 
-async def test_studio_http_request_does_not_get_optional_default(plugin_module, tmp_path):
+async def test_studio_http_request_does_not_get_optional_default(plugin_module, tmp_path):  # noqa: F811
     plugin, _ = await _ready_plugin(plugin_module, tmp_path)
     try:
         routes = [r for r in _routes(plugin) if (r["method"], r["path"]) == ("GET", "/aiimg/studio")]
@@ -45,9 +45,14 @@ def _host_bindings(monkeypatch, require_auth):
     if not _BINDINGS.is_file():
         pytest.skip("需要同工作区的 KiraAI 宿主源码")
     # 只代替未参加本测试的日志、静态页及认证存储，绑定器和 ASGI 路由使用真实实现。
+    def resolve_component_callback(instance, func):
+        name = getattr(func, "__name__", "")
+        return getattr(instance, name, func) if instance is not None and name else func
+
     stubs = {
         "core.logging_manager": {"get_logger": lambda *_: SimpleNamespace(info=lambda *_: None)},
         "core.plugin.pages": {"PluginPage": object, "PluginPageSource": object},
+        "core.plugin.components": {"resolve_component_callback": resolve_component_callback},
         "core.utils.path_utils": {"is_within_directory": lambda *_: False},
         "webui.routes.auth": {"require_auth": require_auth},
     }
@@ -82,7 +87,7 @@ def _app(plugin, monkeypatch):
     return app
 
 
-async def test_kira_registers_all_routes_and_studio_returns_empty_304(plugin_module, tmp_path, monkeypatch):
+async def test_kira_registers_all_routes_and_studio_returns_empty_304(plugin_module, tmp_path, monkeypatch):  # noqa: F811
     httpx = pytest.importorskip("httpx")
     plugin, _ = await _ready_plugin(plugin_module, tmp_path)
     try:
@@ -114,7 +119,7 @@ async def test_kira_registers_all_routes_and_studio_returns_empty_304(plugin_mod
         await plugin.terminate()
 
 
-async def test_raw_studio_upload_uses_real_route_and_preserves_large_bytes(plugin_module, tmp_path, monkeypatch):
+async def test_raw_studio_upload_uses_real_route_and_preserves_large_bytes(plugin_module, tmp_path, monkeypatch):  # noqa: F811
     httpx = pytest.importorskip("httpx")
     plugin, _ = await _ready_plugin(plugin_module, tmp_path)
     try:
@@ -171,7 +176,7 @@ async def test_raw_studio_upload_uses_real_route_and_preserves_large_bytes(plugi
 
 
 @pytest.mark.parametrize("finish", ["disconnect", "cancel", "delete", "save-error", "collision"])
-async def test_raw_studio_upload_publishes_only_after_receiving_all_bytes(plugin_module, tmp_path, monkeypatch, finish):
+async def test_raw_studio_upload_publishes_only_after_receiving_all_bytes(plugin_module, tmp_path, monkeypatch, finish):  # noqa: F811
     pytest.importorskip("fastapi")
     from starlette.requests import Request
 

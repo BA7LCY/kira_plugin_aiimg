@@ -188,6 +188,8 @@ class ProviderSettings:
 
     id: str
     template_key: str = ""
+    # flow2api 视频连接的接口协议：openai（1.3.0 默认）或 gemini。
+    api_protocol: str = "openai"
     base_url: str = ""
     api_keys: list[str] = field(default_factory=list)
     model: str = ""
@@ -234,6 +236,9 @@ class ProviderSettings:
     thinking_level: str = ""
     # Gitee AI 异步接口的扩散步数，0 表示不发送（接口默认 4）。
     num_inference_steps: int = 0
+    # flow2api 视频连接级默认时长与画幅；留空表示不发送，交由工具参数或模型决定。
+    default_seconds: str = ""
+    default_aspect_ratio: str = ""
 
 
 _MODEL_SETTING_FIELDS = (

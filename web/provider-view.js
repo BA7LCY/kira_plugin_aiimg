@@ -78,6 +78,7 @@ export function createProviderView(ctx) {
   }
 
   function providerComplete(provider) {
+    if (!String(provider.id || "").trim()) return false;
     const required = providerRequiredFields(provider);
     return required.every((field) => {
       const value = provider[field];
@@ -166,17 +167,19 @@ export function createProviderView(ctx) {
     const providers = state.config.providers;
     const template = state.templates[0];
     if (!template) return;
-    let index = providers.length + 1;
-    let id = "provider" + index;
-    while (providers.some((item) => item.id === id)) {
-      index += 1;
-      id = "provider" + index;
+    const blank = providers.find((item) => !String(item.id || "").trim());
+    if (blank) {
+      state.selected = blank.id;
+      state.providerError = "";
+      toast("先给当前新连接填好服务商 ID，再新增下一个连接", "error");
+      render();
+      return;
     }
     const defaults = structuredClone(state.providerDefaults[template.key] || {});
-    // 新连接自带空模型列表；模型行只放在连接里，不再有连接级默认模型。
-    providers.push({ ...defaults, id, template_key: template.key, models: [] });
+    // 新连接自带空模型列表；ID 留给用户填写，保存前会检查非空与唯一。
+    providers.push({ ...defaults, id: "", template_key: template.key, models: [] });
     state.modelSelectionEpoch += 1;
-    state.selected = id;
+    state.selected = "";
     state.providerError = "";
     render();
   }

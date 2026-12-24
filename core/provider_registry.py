@@ -121,6 +121,9 @@ class ProviderRegistry:
         settings = ProviderSettings(
             id=str(entry.get("id") or "").strip(),
             template_key=template_key,
+            api_protocol=(
+                str(entry.get("api_protocol") or "openai").strip().lower() or "openai"
+            ),
             base_url=str(entry.get("base_url") or "").strip(),
             api_keys=[
                 str(k).strip()
@@ -163,6 +166,17 @@ class ProviderRegistry:
             seconds=str(entry.get("seconds") or "12").strip(),
             size=str(entry.get("size") or "720P").strip(),
             aspect_ratio=str(entry.get("aspect_ratio") or "16:9").strip(),
+            # 只有 flow2api 视频读取连接级默认时长与画幅；其它模板忽略同名字段。
+            default_seconds=(
+                str(entry.get("default_seconds") or "").strip()
+                if template_key == "flow2api_video"
+                else ""
+            ),
+            default_aspect_ratio=(
+                str(entry.get("default_aspect_ratio") or "").strip()
+                if template_key == "flow2api_video"
+                else ""
+            ),
             request_timeout=int(entry.get("request_timeout_seconds") or 120),
             poll_interval=int(poll_interval_value or poll_interval_default),
             poll_retries=(

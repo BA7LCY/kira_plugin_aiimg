@@ -391,7 +391,7 @@ def normalize_models(
     if template == "tensorart_tams":
         modes = list(VIDEO_MODES)
     elif template == "flow2api_video":
-        modes = ["text", "image", "reference"]
+        modes = ["text", "image", "keyframe", "reference"]
     else:
         modes = ["text"] if "generate_video" in features else []
     result: list[dict] = []
