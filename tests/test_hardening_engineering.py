@@ -95,7 +95,7 @@ def test_docs_agree_with_tool_description():
     assert source.count("不填为普通优先") == 3, "三处工具说明都应声明不填为普通优先"
 
 
-def test_omitted_strict_behaves_like_false(plugin_module, tmp_path):
+def test_omitted_strict_behaves_like_false(plugin_module, tmp_path):  # noqa: F811
     """不写 strict 必须与显式 false 得到同一条链，且 true 只锁点名组。"""
     # 链路前面放一个不属于同名组的模型行（D），strict=True 必须把它排除。
     config = _model_config({
@@ -128,7 +128,7 @@ def test_omitted_strict_behaves_like_false(plugin_module, tmp_path):
     assert "104" not in {item.model for item in explicit_true}, "同名组之外的链项不得混进只用结果"
 
 
-def test_strict_true_without_target_is_rejected(plugin_module, tmp_path):
+def test_strict_true_without_target_is_rejected(plugin_module, tmp_path):  # noqa: F811
     """只用模式却没点名时必须拒绝，与文档「只有确认用户说只用才填 true」配套。"""
     plugin = _static_plugin(plugin_module, tmp_path)
     with pytest.raises(plugin_module.models_mod.ModelSelectionError):
@@ -160,7 +160,7 @@ def test_prompting_argparse_example_still_takes_model():
 @pytest.mark.parametrize("key", [
     "video_enabled", "delivery_timeout_seconds", "video_send_timeout_seconds",
     "video_send_mode", "delivery_attempts", "task_lease_seconds",
-    "task_max_attempts", "providers", "chains",
+    "task_max_attempts", "providers", "chains", "selfie_video_direct",
 ])
 def test_readme_config_table_matches_schema_verbatim(key):
     """README 配置表声明「与配置页逐字相同」，这里逐字核对。"""
