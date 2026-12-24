@@ -1029,6 +1029,23 @@ async def _wait_task(plugin, task_id: str, timeout: float = 10.0):
     raise AssertionError(f"任务 {task_id} 未在 {timeout} 秒内结束")
 
 
+async def _wait_task_images_cleaned(plugin, record, timeout: float = 5.0):
+    """任务结束后等待插件清理临时输入副本，避免依赖平台调度时序。"""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        registry = plugin._temporary_registry()
+        if registry is None:
+            raise AssertionError("插件数据目录未就绪，无法检查临时输入副本")
+        if registry.files(record.task_id) == []:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError(f"任务 {record.task_id} 的临时输入副本未在 {timeout} 秒内清理")
+    assert not any(
+        Path(path).exists() for path in record.extra.get("temporary_images") or []
+    )
+
+
 def _video_config(
     mock: MockFlow2API,
     protocol: str,
@@ -1368,9 +1385,19 @@ def test_video_tool_reference_images_are_sent_unmodified(plugin_module, tmp_path
                 record = await _wait_task(plugin, answer["task_id"])
                 assert record.status == "succeeded", record.error
                 assert record.extra["video_reference_input"] is True
-                extra_images = [record.extra["input_image"], *record.extra["reference_images"]]
+                extra_images = [
+                    Path(record.extra["input_image"]),
+                    *(Path(item) for item in record.extra["reference_images"]),
+                ]
                 assert len(extra_images) == 3
-                assert [Path(item).read_bytes() for item in extra_images] == payloads
+                temp_root = (plugin._data_dir / "temporary-images").resolve()
+                assert all(path.parent.parent == temp_root for path in extra_images)
+                assert [path.name.split("-", 1)[1] for path in extra_images] == [
+                    path.name for path in (first, second, third)
+                ]
+                assert set(map(str, extra_images)) <= set(record.extra["temporary_images"])
+                await _wait_task_images_cleaned(plugin, record)
+                assert all(not path.exists() for path in extra_images)
                 assert len(mock.requests) == 1
                 request = mock.requests[0]["payload"]
                 if protocol == "gemini":

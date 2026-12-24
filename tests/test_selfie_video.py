@@ -13,6 +13,7 @@ from test_flow2api_video import (
     _agnes_video_provider,
     _video_config,
     _wait_task,
+    _wait_task_images_cleaned,
 )
 from test_plugin_lifecycle import (
     _PersonaMgr,
@@ -160,8 +161,12 @@ async def test_selfie_video_uses_persona_directly_by_default(plugin_module, tmp_
             assert record.extra["selfie"] is True
             assert record.extra["selfie_direct"] is True
             staged = Path(record.extra["input_image"])
-            assert staged.is_file()
-            assert staged.read_bytes() == persona.read_bytes()
+            temp_root = (plugin._data_dir / "temporary-images").resolve()
+            assert staged.parent.parent == temp_root
+            assert staged.name.endswith("-persona.png")
+            assert str(staged) in record.extra["temporary_images"]
+            await _wait_task_images_cleaned(plugin, record)
+            assert not staged.exists()
             assert len(mock.requests) == 1
             assert mock.video_requests == 2
             _assert_video_request(
@@ -387,7 +392,13 @@ async def test_selfie_false_keeps_existing_image_video_path(plugin_module, tmp_p
             assert record.status == "succeeded", record.error
             assert not record.extra.get("selfie")
             assert "selfie_direct" not in record.extra
-            assert Path(record.extra["input_image"]).read_bytes() == image.read_bytes()
+            staged = Path(record.extra["input_image"])
+            temp_root = (plugin._data_dir / "temporary-images").resolve()
+            assert staged.parent.parent == temp_root
+            assert staged.name.endswith("-existing-image.png")
+            assert str(staged) in record.extra["temporary_images"]
+            await _wait_task_images_cleaned(plugin, record)
+            assert not staged.exists()
             assert len(mock.requests) == 1
             assert mock.video_requests == 2
             request = mock.requests[0]
