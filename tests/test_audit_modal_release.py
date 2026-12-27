@@ -498,7 +498,7 @@ def test_release_failure_does_not_skip_other_steps_or_other_nodes(failure):
     assert result['hidden'] and result['children'] == 0
 
 
-def test_original_module_graph_links_as_real_esm():
+def test_current_module_graph_links_as_real_esm():
     result = run_web_scenario('syntax', modules=_sources())
     assert result['status'] == 'linked'
     original_modules = {
@@ -509,6 +509,6 @@ def test_original_module_graph_links_as_real_esm():
         'studio.js', 'tams-balance.js', 'tams-template.js', 'task-view.js', 'ui-controls.js',
         'video-covers.js',
     }
-    assert len(result['modules']) == 23
-    assert set(result['modules']) == original_modules | {'gallery-filters.js'}
+    assert len(result['modules']) == 24
+    assert set(result['modules']) == original_modules | {'gallery-filters.js', 'transfer.js'}
     assert set(result['modules'].values()) == {'linked'}

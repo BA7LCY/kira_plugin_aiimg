@@ -8,10 +8,11 @@ import time
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TextIO
+from typing import Callable, TextIO
 from zipfile import ZIP_STORED, ZipFile
 
 from .image_store import ImageStore
+from .transfers import ExportCancelled
 
 _MEDIA_KINDS = frozenset({"image", "frame", "selfie", "video"})
 _GALLERY_FIELDS = (
@@ -82,14 +83,29 @@ def _append_json(stream: TextIO, item: dict, first: bool) -> bool:
     return False
 
 
+def _write_member(
+    archive: ZipFile, source: Path, member: str, cancel_check: Callable[[], bool] | None,
+) -> None:
+    """按小块把原媒体写进 ZIP，取消请求不必等整张大图或视频写完。"""
+    with source.open("rb") as reader, archive.open(member, "w", force_zip64=True) as entry:
+        while True:
+            if cancel_check is not None and cancel_check():
+                raise ExportCancelled("导出已取消")
+            chunk = reader.read(1024 * 1024)
+            if not chunk:
+                break
+            entry.write(chunk)
+
+
 def export_gallery(
     store: ImageStore, out_path: str | Path, *, query: str = "", kind: str = "",
     favorite: bool | None = None, sort: str = "new", since: float | None = None,
     before: float | None = None, batch_id: str = "", model: str = "",
+    cancel_check: Callable[[], bool] | None = None,
 ) -> Path:
     """导出固定筛选的全库图片、视频原文件和图库／缺失清单。
 
-    记录来自独立只读快照；原文件由 ZipFile.write 分块读取，开启 ZIP64，
+    记录来自独立只读快照；原文件由 ZipFile.open 分块读取并写入成员，开启 ZIP64，
     不设总量、条数或单文件硬上限。缺失源跳过，成员开始后的 I/O 失败则整包
     失败。排他创建不会覆盖旧包，失败只删除本次新包和自有 sidecar，不删源。
     外层必须等收集与打包 worker 收尾后再关闭 Store。
@@ -128,6 +144,8 @@ def export_gallery(
                     first_gallery = first_missing = True
                     with closing(store.iter_gallery(**filters)) as records:
                         for record in records:
+                            if cancel_check is not None and cancel_check():
+                                raise ExportCancelled("导出已取消")
                             matched_count += 1
                             source, reason = _media_source(record, roots)
                             if source is not None and (
@@ -139,7 +157,7 @@ def export_gallery(
                                 member = _member_name(matched_count, source)
                                 archive._member_started = False
                                 try:
-                                    archive.write(source, member)
+                                    _write_member(archive, source, member, cancel_check)
                                 except (FileNotFoundError, NotADirectoryError):
                                     if archive._member_started:
                                         # 已出现成员后不能把破损包伪装成「只少一项」。
@@ -157,6 +175,8 @@ def export_gallery(
                             first_gallery = _append_json(gallery_stream, item, first_gallery)
                     gallery_stream.write("\n]\n")
                     missing_stream.write("\n]\n")
+                if cancel_check is not None and cancel_check():
+                    raise ExportCancelled("导出已取消")
                 # 不同时打开 ZIP 写成员和媒体文件；sidecar 完成、关闭后再写入 ZIP。
                 archive.write(gallery_path, "gallery.json")
                 archive.write(missing_path, "missing.json")

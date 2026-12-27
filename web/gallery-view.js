@@ -1,6 +1,7 @@
 // 图库控件、成功结果、多选与视频封面；纯筛选快照和请求身份由独立组件维护。
 import { createVideoCoverManager } from "./video-covers.js";
-import { galleryFilterSnapshot, galleryImmediateSnapshot, galleryClearFilterSnapshot, galleryQueryParams, galleryFilterIdentity, createGalleryQueryController, readGalleryArchive } from "./gallery-filters.js";
+import { galleryFilterSnapshot, galleryImmediateSnapshot, galleryClearFilterSnapshot, galleryQueryParams, galleryFilterIdentity, createGalleryQueryController } from "./gallery-filters.js";
+import { downloadExport } from "./transfer.js";
 
 export function createGalleryView(ctx) {
   const { state, api, refreshStatus, BASE, render, openImage } = ctx;
@@ -268,27 +269,32 @@ export function createGalleryView(ctx) {
     const current = () => seq === gallerySeq && state.view === "gallery" && holder.isConnected && $("#gallery-holder") === holder;
     galleryExporting = true; exportController = controller;
     if (button) button.disabled = true;
-    let timedOut = false, objectUrl = "", link = null, downloaded = false;
-    const deadline = window.setTimeout(() => { timedOut = true; controller.abort(); }, 30000);
     try {
-      const response = await requestFile(BASE + "/gallery/export?" + galleryQueryParams(filters).toString(), {
-        credentials: "same-origin", signal: controller.signal,
+      const result = await downloadExport({
+        base: BASE,
+        body: {
+          kind: "gallery",
+          filters: {
+            q: filters.galleryQuery,
+            kind: filters.galleryKind,
+            favorite: filters.galleryTab === "fav" ? 1 : -1,
+            sort: filters.gallerySort,
+            date_from: filters.galleryDateFrom,
+            date_to: filters.galleryDateTo,
+            batch: filters.galleryBatch,
+            model: filters.galleryModel,
+          },
+        },
+        filename: "aiimg-gallery.zip",
+        signal: controller.signal,
       });
       if (!current()) return;
-      const { archive, filename } = await readGalleryArchive(response);
-      if (!current()) return;
-      objectUrl = URL.createObjectURL(archive);
-      objectUrlTimers.set(objectUrl, 0);
-      link = document.createElement("a"); link.href = objectUrl; link.download = filename;
-      document.body.append(link); link.click(); downloaded = true;
-      objectUrlTimers.set(objectUrl, window.setTimeout(() => releaseGalleryObjectUrl(objectUrl), 1000));
-      toast("筛选结果下载已开始；缺失文件会跳过，清单保存在 ZIP 内");
+      toast(result.mode === "range"
+        ? "筛选结果已保存；缺失文件会跳过，清单保存在 ZIP 内"
+        : "筛选结果下载已开始；缺失文件会跳过，清单保存在 ZIP 内");
     } catch (error) {
-      if (current()) toast(timedOut ? "导出超过 30 秒没有响应，请重试" : String(error?.message || error), "error");
+      if (current() && (!error || error.name !== "AbortError")) toast(String(error?.message || error), "error");
     } finally {
-      window.clearTimeout(deadline);
-      if (link) link.remove();
-      if (objectUrl && !downloaded) releaseGalleryObjectUrl(objectUrl);
       if (exportController === controller) { exportController = null; galleryExporting = false; }
       if (button) button.disabled = false;
       syncFilterStatus();

@@ -157,23 +157,45 @@ _SCENARIO = r"""
   URL.revokeObjectURL = value => revoked.push(value);
   let exportGate = null;
   globalThis.fetch = (path, options = {}) => {
-    fetchCalls.push({path, query: params(path), credentials: options.credentials, signal: options.signal});
+    const method = options.method || 'GET';
+    let body = null;
+    if (typeof options.body === 'string' && options.body) { try { body = JSON.parse(options.body); } catch {} }
+    fetchCalls.push({path, method, body, credentials: options.credentials, signal: options.signal});
     const mode = input.export_mode || 'zip';
-    const reply = {
-      ok: !['unauthorized', 'server'].includes(mode), status: mode === 'unauthorized' ? 401 : mode === 'server' ? 500 : 200,
+    const reply = (status, data, type = 'application/json') => ({
+      ok: status >= 200 && status < 300, status,
       headers: {get(name) {
-        if (name === 'content-type') return ['json', 'unauthorized'].includes(mode) ? 'application/json' : mode === 'html' ? 'text/html' : 'application/zip';
-        if (name === 'content-disposition') return 'attachment; filename="../历史图库.zip"';
+        const key = String(name).toLowerCase();
+        if (key === 'content-type') return type;
         return '';
       }},
-      async json() { return {error: '导出服务端明确失败'}; },
-      async blob() {
-        if (mode === 'blob-error') throw new Error('导出正文读取失败');
-        return new Blob(mode === 'empty' ? [] : mode === 'bad-zip' ? ['不是ZIP'] : [new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4])], {type: 'application/zip'});
-      },
+      async json() { if (type !== 'application/json') throw new Error('不是 JSON'); return data; },
+    });
+    const make = () => {
+      if (method === 'POST') {
+        if (mode === 'unauthorized') return reply(401, {error: '请先登录'});
+        if (mode === 'server') return reply(500, {error: '导出服务端明确失败'});
+        if (mode === 'json') return reply(200, {error: '导出服务端明确失败'});
+        if (mode === 'html') return reply(200, {}, 'text/html');
+        return reply(202, {ok: true, export_id: 'e1', status: 'running',
+          filename: 'aiimg-gallery-20261227.zip', size: 0, error: '', expires_at: 0, download_url: ''});
+      }
+      if (method === 'GET') {
+        if (mode === 'failed') return reply(200, {ok: true, export_id: 'e1', status: 'failed',
+          filename: '历史图库.zip', size: 0, error: '打包失败', expires_at: 0, download_url: ''});
+        if (mode === 'cancelled') return reply(200, {ok: true, export_id: 'e1', status: 'cancelled',
+          filename: '历史图库.zip', size: 0, error: '导出已取消', expires_at: 0, download_url: ''});
+        if (mode === 'empty') return reply(200, {ok: true, export_id: 'e1', status: 'ready',
+          filename: '历史图库.zip', size: 0, error: '', expires_at: 0, download_url: '/transfers/exports/e1/file'});
+        if (mode === 'expired') return reply(410, {error: '导出记录不存在或已过期'});
+        return reply(200, {ok: true, export_id: 'e1', status: 'ready',
+          filename: '历史图库.zip', size: 8, error: '', expires_at: 0, download_url: '/transfers/exports/e1/file'});
+      }
+      if (method === 'DELETE') return reply(200, {ok: true, status: 'cancelled'});
+      return reply(404, {error: 'unexpected'});
     };
-    if (input.defer_export) return new Promise(resolve => { exportGate = () => resolve(reply); });
-    return Promise.resolve(reply);
+    if (input.defer_export && method === 'POST') return new Promise(resolve => { exportGate = () => resolve(make()); });
+    return Promise.resolve(make());
   };
   state.view = 'gallery'; state.galleryQuery = ''; state.galleryKind = ''; state.gallerySort = 'new';
   state.galleryTab = 'all'; state.gallerySelect = true; state.galleryPicked = [];
@@ -288,7 +310,7 @@ _SCENARIO = r"""
   else if (input.defer_export) { exportGate(); await tick(); }
   if (gates[0]) { gates[0].reject(new Error('草稿查询失败')); await tick(); }
   await advance(1000);
-  return {supported: true, appliedQuery, fetchCalls: fetchCalls.map(row => ({path: row.path, query: row.query, credentials: row.credentials, aborted: row.signal?.aborted || false})),
+  return {supported: true, appliedQuery, fetchCalls: fetchCalls.map(row => ({path: row.path, method: row.method, body: row.body, query: row.query, credentials: row.credentials, aborted: row.signal?.aborted || false})),
     busy, exportingRecords: state.exporting, disabledAfter: exportButton.disabled, urls, revoked, downloads,
     leftoverLinks: document.body.querySelectorAll('a').length, toast: root('toast').textContent};
 })()
@@ -469,29 +491,34 @@ def test_model_catalog_is_global_literal_safe_and_does_not_reset_on_page_or_refr
 
 def test_export_captures_successful_applied_all_filters_not_page_selection_or_draft():
     result = _run("export", defer_export=True)
-    assert result["supported"] and result["busy"] and len(result["fetchCalls"]) == 1
+    assert result["supported"] and result["busy"] and len(result["fetchCalls"]) == 2
     expected = {key: value for key, value in result["appliedQuery"].items() if key not in {"offset", "limit"}}
-    assert result["fetchCalls"][0]["query"] == expected
-    assert result["fetchCalls"][0]["path"].split('?')[0].endswith('/gallery/export')
-    assert result["fetchCalls"][0]["credentials"] == "same-origin"
+    expected["favorite"] = 1 if expected.get("favorite") == "1" else -1
+    create = result["fetchCalls"][0]
+    assert create["method"] == "POST" and create["path"].endswith("/transfers/exports")
+    assert create["body"] == {"kind": "gallery", "filters": expected}
+    assert create["credentials"] == "same-origin"
     assert not ({"offset", "limit", "ids", "days"} & expected.keys())
-    assert len(result["urls"]) == len(result["downloads"]) == len(result["revoked"]) == 1
+    assert result["fetchCalls"][1]["method"] == "GET" and result["fetchCalls"][1]["path"].endswith("/transfers/exports/e1")
+    assert not result["urls"] and not result["revoked"]
+    assert len(result["downloads"]) == 1
     assert result["downloads"][0]["name"] == "历史图库.zip" and result["leftoverLinks"] == 0
     assert not result["disabledAfter"] and not result["exportingRecords"]
 
 
-@pytest.mark.parametrize("mode", ["unauthorized", "json", "server", "html", "blob-error", "empty", "bad-zip"])
+@pytest.mark.parametrize("mode", ["unauthorized", "json", "server", "html", "failed", "cancelled", "empty", "expired"])
 def test_export_http_mime_json_blob_and_empty_zip_failures_unlock_without_false_download(mode: str):
     result = _run("export", export_mode=mode)
-    assert result["supported"] and len(result["fetchCalls"]) == 1
+    assert result["supported"] and len(result["fetchCalls"]) >= 1
     assert not result["urls"] and not result["downloads"] and not result["revoked"]
     assert not result["disabledAfter"] and not result["exportingRecords"] and result["leftoverLinks"] == 0
-    assert "已开始" not in result["toast"] and result["toast"]
+    assert "已开始" not in result["toast"] and "已保存" not in result["toast"] and result["toast"]
 
 
 def test_export_download_click_failure_releases_its_object_url():
     result = _run("export", click_error=True)
-    assert result["supported"] and len(result["urls"]) == len(result["revoked"]) == 1
+    assert result["supported"] and not result["urls"] and not result["revoked"]
+    assert len(result["downloads"]) == 1
     assert result["leftoverLinks"] == 0 and not result["disabledAfter"]
     assert "下载点击失败" in result["toast"]
 
@@ -499,6 +526,7 @@ def test_export_download_click_failure_releases_its_object_url():
 def test_export_leave_aborts_and_no_late_download_is_started():
     result = _run("export-leave", defer_export=True)
     assert result["supported"] and result["fetchCalls"][0]["aborted"]
+    assert any(call["method"] == "DELETE" for call in result["fetchCalls"])
     assert not result["urls"] and not result["downloads"] and result["leftoverLinks"] == 0
     assert not result["exportingRecords"]
 
@@ -506,7 +534,7 @@ def test_export_leave_aborts_and_no_late_download_is_started():
 def test_original_22_plus_filter_helper_are_all_real_linked_modules():
     result = run_web_scenario("syntax", modules=_sources())
     assert result["status"] == "linked"
-    assert set(result["modules"]) == _ORIGINAL_MODULES | {"gallery-filters.js"}
+    assert set(result["modules"]) == _ORIGINAL_MODULES | {"gallery-filters.js", "transfer.js"}
     assert set(result["modules"].values()) == {"linked"}
 
 

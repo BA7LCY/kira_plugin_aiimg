@@ -20,7 +20,7 @@ _ORIGINAL_MODULES = {
     "model-presets.js", "overview-view.js", "prompt-presets.js", "provider-editor.js",
     "provider-view.js", "reference-library.js", "settings-view.js", "studio-settings.js",
     "studio.js", "tams-balance.js", "tams-template.js", "task-view.js", "ui-controls.js",
-    "video-covers.js", "gallery-filters.js",
+    "video-covers.js", "gallery-filters.js", "transfer.js",
 }
 
 
@@ -243,7 +243,7 @@ def test_date_batch_button_and_help_explicitly_query_whole_gallery() -> None:
     assert "包含起止日" in result["help"]
 
 
-def test_all_original_23_modules_link_without_a_new_helper() -> None:
+def test_all_current_24_modules_link_without_a_new_helper() -> None:
     result = run_web_scenario("syntax", modules=_sources())
     assert result["status"] == "linked"
     assert set(result["modules"]) == _ORIGINAL_MODULES

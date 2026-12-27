@@ -121,9 +121,31 @@ SCENARIO = r"""
   }
   if (input.op === 'import') {
     const { renderStudio } = await import('./studio.js');
-    const readers = [];
-    globalThis.FileReader = class {
-      readAsText() { readers.push(this); } readAsDataURL() { readers.push(this); }
+    const reply = (status, data) => ({ok: status >= 200 && status < 300, status,
+      headers: {get: key => String(key).toLowerCase() === 'content-type' ? 'application/json' : ''},
+      json: async () => data});
+    const transferCalls = [];
+    let uploaded = 0;
+    globalThis.fetch = async (url, options = {}) => {
+      const path = String(url), method = options.method || 'GET';
+      if (path.endsWith('/transfers/uploads') && method === 'POST') {
+        const body = JSON.parse(options.body); transferCalls.push({method, body});
+        if (input.fail) return reply(400, {ok: false, error: '上传失败'});
+        uploaded = 0;
+        return reply(201, {ok: true, upload_id: 'u1', filename: body.filename,
+          kind: input.zip ? 'archive' : 'json', size: body.size, offset: 0, completed: false, expires_at: 0});
+      }
+      if (path.endsWith('/transfers/uploads/u1') && method === 'PUT') {
+        transferCalls.push({method, offset: options.headers['X-Upload-Offset']});
+        uploaded = 1;
+        return reply(200, {ok: true, upload_id: 'u1', filename: input.zip ? 'B.zip' : 'B.json',
+          kind: input.zip ? 'archive' : 'json', size: 1, offset: uploaded, completed: true, expires_at: 0});
+      }
+      if (path.endsWith('/transfers/uploads/u1') && method === 'DELETE') {
+        transferCalls.push({method});
+        return reply(200, {ok: true, deleted: true});
+      }
+      throw new Error('unexpected fetch ' + method + ' ' + path);
     };
     const calls = [], pending = [];
     const page = renderStudio(root('view'), {el, icon: () => el('span'), toast: ui.toast, confirm: () => true,
@@ -140,17 +162,79 @@ SCENARIO = r"""
     const previewButton = button('先预览'), applyButton = button('确认导入');
     const first = fire(previewButton); if (!input.inflight) await first;
     const file = page.querySelector('.st-import input[type="file"]');
-    file.files = [{name: input.zip ? 'B.zip' : 'B.json', type: input.zip ? 'application/zip' : 'application/json'}];
+    file.files = [{name: input.zip ? 'B.zip' : 'B.json', size: 1, lastModified: 1,
+      type: input.zip ? 'application/zip' : 'application/json', slice: () => 'X'}];
     const reading = fire(file, 'change');
     if (input.inflight) { pending[0]({will_import: 1, names:['A']}); await first; }
     const disabled = applyButton.disabled;
     await fire(applyButton); await fire(previewButton);
     const before = calls.length;
-    if (input.fail) readers[0].onerror(); else {readers[0].result = input.zip ? 'data:application/zip;base64,Qg==' : 'B'; readers[0].onload();}
     await reading;
     const afterReadDisabled = applyButton.disabled;
     if (!input.fail) { await fire(previewButton); await fire(applyButton); }
-    return { disabled, afterReadDisabled, before, calls, notices };
+    return { disabled, afterReadDisabled, before, calls, notices, transferCalls };
+  }
+  if (input.op === 'import_race') {
+    const { renderStudio } = await import('./studio.js');
+    const reply = (status, data) => ({ ok: status >= 200 && status < 300, status,
+      headers: { get: key => String(key).toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => data });
+    const uploads = new Map();
+    const pending = {};
+    const aborted = [];
+    const puts = [];
+    globalThis.fetch = async (url, options = {}) => {
+      const path = String(url), method = options.method || 'GET';
+      if (path.endsWith('/transfers/uploads') && method === 'POST') {
+        const body = JSON.parse(options.body);
+        const id = 'u' + uploads.size;
+        uploads.set(id, { name: body.filename, size: body.size });
+        return reply(201, { ok: true, upload_id: id, filename: body.filename, kind: 'json',
+          size: body.size, offset: 0, completed: false });
+      }
+      if (method === 'PUT') {
+        const id = path.split('/').pop();
+        puts.push(id);
+        return await new Promise((resolve, reject) => {
+          const onAbort = () => { aborted.push(id); const error = new Error('aborted'); error.name = 'AbortError'; reject(error); };
+          if (options.signal) options.signal.addEventListener('abort', onAbort, { once: true });
+          const info = uploads.get(id);
+          pending[id] = () => resolve(reply(200, { ok: true, upload_id: id, filename: info.name,
+            size: info.size, offset: info.size, completed: true }));
+        });
+      }
+      if (method === 'DELETE') return reply(200, { ok: true, deleted: true });
+      throw new Error('unexpected fetch ' + method + ' ' + path);
+    };
+    const calls = [];
+    const page = renderStudio(root('view'), { el, icon: () => el('span'), toast: ui.toast, confirm: () => true,
+      api: async (path, options) => {
+        if (path === '/studio' || path.startsWith('/studio?')) return { items: [], total: 0 };
+        const body = JSON.parse(options.body); calls.push({ path, body });
+        return body.apply ? { items: [], imported: 1, images: 0 } : { will_import: 1, names: ['A'] };
+      }});
+    await tick();
+    const button = text => page.querySelectorAll('button').find(node => node.textContent.trim() === text);
+    await fire(button('导入'));
+    const file = page.querySelector('.st-import input[type="file"]');
+    const makeFile = name => ({ name, size: 1, lastModified: 1, type: 'application/json', slice: () => 'X' });
+    const previewButton = button('先预览'), applyButton = button('确认导入');
+    const note = () => page.querySelector('.st-import-source').textContent;
+    file.files = [makeFile('A.json')];
+    const readingA = fire(file, 'change');
+    for (let i = 0; i < 100 && !pending.u0; i++) await tick();
+    file.files = [makeFile('B.json')];
+    const readingB = fire(file, 'change');
+    for (let i = 0; i < 100 && !pending.u1; i++) await tick();
+    const duringB = { disabled: previewButton.disabled, applyDisabled: applyButton.disabled,
+      aborted: aborted.slice(), note: note(), puts: puts.slice() };
+    pending.u1();
+    await readingB; await readingA; await tick();
+    const afterB = { disabled: previewButton.disabled, note: note() };
+    await fire(previewButton); await tick();
+    const previewed = { applyDisabled: applyButton.disabled, calls: calls.slice() };
+    await fire(applyButton); await tick();
+    return { duringB, afterB, previewed, calls, puts, aborted, uploads: [...uploads.keys()], notices };
   }
   throw new Error('Unknown offline scenario');
 })()
@@ -248,10 +332,23 @@ def test_w02_new_file_invalidates_old_preview_before_reader_finishes(tmp_path, z
     if not fail:
         assert len(result['calls']) == 3 and result['calls'][-1]['body']['apply']
         body = result['calls'][-1]['body']
-        if zip_file:
-            assert body.get('archive') == 'data:application/zip;base64,Qg=='
-        else:
-            assert body.get('text') == 'B'
+        assert body.get('upload_id') == 'u1'
+        assert 'archive' not in body and 'text' not in body
+        assert any(call.get('method') == 'PUT' for call in result['transferCalls'])
+        assert any(call.get('method') == 'DELETE' for call in result['transferCalls'])
+
+def test_import_reselect_during_upload_keeps_new_file(tmp_path):
+    result = _run(tmp_path, 'import_race')
+    assert result['duringB']['aborted'] == ['u0']
+    assert result['duringB']['disabled'] is True and result['duringB']['applyDisabled'] is True
+    assert 'B.json' in result['duringB']['note']
+    assert result['puts'] == ['u0', 'u1']
+    assert result['afterB']['disabled'] is False and 'B.json' in result['afterB']['note']
+    assert result['previewed']['applyDisabled'] is False
+    assert result['calls'][0]['body'] == {'upload_id': 'u1', 'apply': False, 'overwrite': False}
+    assert result['calls'][-1]['body']['upload_id'] == 'u1'
+    assert result['calls'][-1]['body']['apply'] is True
+
 
 @pytest.mark.parametrize('use_image', [False, True])
 def test_m04_web_save_keeps_explicit_image_flag_and_omits_untouched_image(tmp_path, use_image):

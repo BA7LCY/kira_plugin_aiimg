@@ -247,8 +247,8 @@ def test_studio_materials_can_be_selected_deleted_and_exported_in_bulk():
 
     # 批量删除/导出各发一次请求；翻页保留选择，切分类和搜索才清空。
     assert 'api("/studio/delete-many"' in script
-    assert "EXPORT_SELECTED_URL" in script
-    assert 'body: JSON.stringify({ ids })' in script
+    assert "downloadExport" in script
+    assert 'body: { kind: "studio", ids }' in script
     assert "batchAll.addEventListener" in script
     assert "batchCancel.addEventListener" in script
     assert "batchDelete.addEventListener" in script
@@ -285,7 +285,7 @@ def test_studio_import_can_overwrite_and_large_packages_do_not_time_out():
 
 
 def test_studio_settings_give_every_category_a_chance_slider():
-    script = web_source()
+    web_source()
     studio = (WEB_DIR / "studio.js").read_text(encoding="utf-8")
     css = (WEB_DIR / "studio.css").read_text(encoding="utf-8")
     settings = function_source("studioSettingsCard")
@@ -334,7 +334,7 @@ def test_provider_rows_show_health_from_the_metrics_endpoint():
 
 
 def test_reference_edits_refresh_only_the_grid_and_keep_other_drafts():
-    script = web_source()
+    web_source()
     helper = function_source("applyReferenceFiles")
     grid = function_source("renderReferenceManagerGrid")
 
@@ -387,7 +387,7 @@ def test_reference_cards_edit_person_authorization_and_keep_file_ordering():
 
 
 def test_reference_metadata_is_preserved_and_allowed_ids_accept_lines_or_commas():
-    script = web_source()
+    web_source()
     normalizer = function_source("normalizeReferenceFiles")
     parser = function_source("parseAllowedSenders")
 
@@ -402,7 +402,7 @@ def test_reference_metadata_is_preserved_and_allowed_ids_accept_lines_or_commas(
 
 
 def test_reference_save_errors_keep_drafts_and_newer_edits():
-    script = web_source()
+    web_source()
     save = function_source("saveReferencePerson")
     failed = save.split("} catch (error) {")[1].split("} finally {")[0]
     opener = function_source("openReferenceManager")
@@ -420,7 +420,7 @@ def test_reference_save_errors_keep_drafts_and_newer_edits():
 
 
 def test_reference_upload_rejects_ok_false_before_applying_files():
-    script = web_source()
+    web_source()
     upload = function_source("uploadReferences")
 
     assert upload.index("data?.ok === false") < upload.index("applyReferenceFiles(data.files)")
@@ -713,7 +713,7 @@ def test_result_origin_allowlist_uses_the_list_item_editor():
 
 
 def test_preset_editor_button_sits_next_to_the_chip():
-    script = web_source()
+    web_source()
     body = function_source("presetField")
 
     # 不插入占位；按钮紧跟本行标签。

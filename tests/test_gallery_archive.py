@@ -1,5 +1,8 @@
 """全库图库原文件 ZIP：流式输出、安全路径和资源所有权。"""
 
+# 测试参数会重新绑定同名 fixture；保留导入供 pytest 查找。
+# ruff: noqa: F811
+
 from __future__ import annotations
 
 import hashlib
@@ -10,7 +13,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from test_gallery_filters import PNG, _seed, store
+from test_gallery_filters import PNG, _seed, store  # noqa: F401
 
 
 def _export(store, out_path, **filters):
@@ -183,14 +186,15 @@ def test_exclusive_collision_preserves_existing_package_and_all_sources(store):
 def test_disappearance_before_member_start_is_a_missing_row_not_a_failed_package(store, monkeypatch):
     missing = _seed(store, "gone", created_at=100)
     kept = _seed(store, "kept", created_at=101)
-    write = ZipFile.write
+    module = importlib.import_module("core.gallery_export")
+    write_member = module._write_member
 
-    def disappeared(self, filename, arcname=None, *args, **kwargs):
-        if str(arcname).startswith("media/") and Path(filename) == Path(missing["path"]):
+    def disappeared(archive, source, member, cancel_check):
+        if Path(source) == Path(missing["path"]):
             raise FileNotFoundError("controlled disappearance before member start")
-        return write(self, filename, arcname, *args, **kwargs)
+        return write_member(archive, source, member, cancel_check)
 
-    monkeypatch.setattr(ZipFile, "write", disappeared)
+    monkeypatch.setattr(module, "_write_member", disappeared)
     out = store.data_dir / "exports" / "missing-before.zip"
     _export(store, out)
     with ZipFile(out) as archive:
@@ -211,15 +215,14 @@ def test_disappearance_after_member_start_fails_the_whole_owned_package(store, m
     out.parent.mkdir()
     existing = out.parent / "existing.zip"
     existing.write_bytes(b"old-package")
-    write = ZipFile.write
+    module = importlib.import_module("core.gallery_export")
+    write_member = module._write_member
 
-    def disappeared(self, filename, arcname=None, *args, **kwargs):
-        result = write(self, filename, arcname, *args, **kwargs)
-        if str(arcname).startswith("media/"):
-            raise FileNotFoundError("controlled disappearance after member start")
-        return result
+    def disappeared(archive, source, member, cancel_check):
+        write_member(archive, source, member, cancel_check)
+        raise FileNotFoundError("controlled disappearance after member start")
 
-    monkeypatch.setattr(ZipFile, "write", disappeared)
+    monkeypatch.setattr(module, "_write_member", disappeared)
     with pytest.raises(FileNotFoundError, match="controlled disappearance after member start"):
         _export(store, out)
     assert not out.exists() and existing.read_bytes() == b"old-package"
@@ -234,15 +237,26 @@ def test_write_failure_after_start_removes_only_this_owned_output(store, monkeyp
     out.parent.mkdir()
     existing = out.parent / "existing.zip"
     existing.write_bytes(b"old")
-    write = ZipFile.write
+    module = importlib.import_module("core.gallery_export")
+    write_member = module._write_member
 
-    def broken(self, filename, arcname=None, *args, **kwargs):
-        result = write(self, filename, arcname, *args, **kwargs)
-        if (target == "media" and str(arcname).startswith("media/")) or arcname == target:
+    def broken_member(archive, source, member, cancel_check):
+        result = write_member(archive, source, member, cancel_check)
+        if target == "media":
             raise OSError("controlled write failure after member start")
         return result
 
-    monkeypatch.setattr(ZipFile, "write", broken)
+    monkeypatch.setattr(module, "_write_member", broken_member)
+    if target != "media":
+        write = ZipFile.write
+
+        def broken(self, filename, arcname=None, *args, **kwargs):
+            result = write(self, filename, arcname, *args, **kwargs)
+            if arcname == target:
+                raise OSError("controlled write failure after member start")
+            return result
+
+        monkeypatch.setattr(ZipFile, "write", broken)
     with pytest.raises(OSError, match="controlled write failure"):
         _export(store, out)
     assert not out.exists() and existing.read_bytes() == b"old"

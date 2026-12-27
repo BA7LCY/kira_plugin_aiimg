@@ -230,3 +230,32 @@ async def test_raw_studio_upload_publishes_only_after_receiving_all_bytes(plugin
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
         await plugin.terminate()
+
+
+async def test_transfer_upload_route_accepts_chunks_through_real_host(plugin_module, tmp_path, monkeypatch):  # noqa: F811
+    httpx = pytest.importorskip("httpx")
+    plugin, _ = await _ready_plugin(plugin_module, tmp_path)
+    try:
+        app = _app(plugin, monkeypatch)
+        base = f"/api/plugin/{_PLUGIN_ID}/aiimg/transfers/uploads"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.post(base, json={"filename": "a.zip", "size": 3})).status_code == 401
+            client.headers["Authorization"] = "Bearer synthetic-fixture"
+            created = await client.post(base, json={"filename": "a.zip", "size": 3})
+            assert created.status_code == 201
+            upload_id = created.json()["upload_id"]
+            first = await client.put(
+                f"{base}/{upload_id}", content=b"ab",
+                headers={"X-Upload-Offset": "0", "Content-Type": "application/octet-stream"},
+            )
+            assert first.status_code == 200 and first.headers["x-upload-offset"] == "2"
+            second = await client.put(
+                f"{base}/{upload_id}", content=b"c",
+                headers={"X-Upload-Offset": "2", "Content-Type": "application/octet-stream"},
+            )
+            assert second.status_code == 200 and second.headers["x-upload-offset"] == "3"
+            status = await client.get(f"{base}/{upload_id}")
+            assert status.status_code == 200
+            assert status.json()["offset"] == 3 and status.json()["completed"] is True
+    finally:
+        await plugin.terminate()

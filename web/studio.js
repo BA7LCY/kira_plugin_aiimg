@@ -1,11 +1,8 @@
 // 摄影棚页面：素材列表、看图、编辑、导入导出都在这里。
 // 页面跑在 Kira 的 iframe 里，网络、节点构造、提示和确认一律从 ctx 取，
-// 不碰 app.js 的内部状态，也不用 localStorage（iframe 里不保证能写）。
+// 不碰 app.js 的内部状态；跨刷新续传记录由 transfer.js 自己尝试写入。
 import { icon } from "./icons.js";
-
-// 导出是二进制下载，ctx.api 只解析 JSON，所以这里单独拼一次完整地址。
-const EXPORT_URL = "/api/plugin/kira_plugin_aiimg/aiimg/studio/export";
-const EXPORT_SELECTED_URL = "/api/plugin/kira_plugin_aiimg/aiimg/studio/export-selected";
+import { deleteUpload, downloadExport, forgetUpload, uploadFile } from "./transfer.js";
 
 const CATEGORY_KEYS = ["style", "hair", "clothing", "scene", "action", "expression", "camera", "item", "unclassified"];
 const CATEGORY_LABELS = {
@@ -128,25 +125,6 @@ function requireMaterialList(data) {
 
 function messageOf(error) {
   return String((error && error.message) || error || "操作没有成功");
-}
-
-// 图片先在本地读成 data_url 给用户看，点保存时才真正上传。
-function readDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("读取文件失败"));
-    reader.readAsDataURL(file);
-  });
-}
-
-function readTextFile(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("读取文件失败"));
-    reader.readAsText(file);
-  });
 }
 
 function today() {
@@ -1371,20 +1349,24 @@ export function renderStudio(root, ctx) {
     let previewed = false;
     let willImport = 0;
     let working = false;
-    // 一次只认一个来源：贴 JSON、选一个包（.zip 里带配图），或者填本机
+    // 一次只认一个来源：贴 JSON、选一个 .zip/.json（分块上传，可续传），或者填本机
     // 文件夹路径（服务端直接读那个目录里的 presets.json / studio.json）。
-    let archive = "";
     let folderPath = "";
+    // 选中的文件和已经传好的上传会话分开记：上传失败后点预览还能接着传。
+    let pendingFile = null;
+    let uploadInfo = null;
+    let uploadController = null;
+    let uploadPromise = null;
     // 预览算出来的结果只对发起时那份来源成立；来源或覆盖开关一变就得重新预览。
     let previewSnapshot = null;
-    // 来源每变一次就 +1，迟到的预览和迟到的读文件都只认自己那一代。
+    // 来源每变一次就 +1，迟到的预览和迟到的上传回调都只认自己那一代。
     let importEpoch = 0;
     let fileReadEpoch = null;
 
     // 把当前来源压成一个快照：模式、内容本身、以及会不会覆盖同名素材。
     function currentSnapshot() {
-      const mode = folderPath ? "folder" : archive ? "archive" : "text";
-      const body = folderPath || archive || importArea.value.trim();
+      const mode = uploadInfo && uploadInfo.completed ? "upload" : folderPath ? "folder" : "text";
+      const body = mode === "upload" ? uploadInfo.upload_id : (folderPath || importArea.value.trim());
       return { mode, body, overwrite: overwriteCheck.checked, epoch: importEpoch };
     }
 
@@ -1527,13 +1509,103 @@ export function renderStudio(root, ctx) {
       applyButton.disabled = true;
       result.replaceChildren(el("p", { class: "hint" }, "内容变了，重新点「先预览」看一眼再导入。"));
     }
+    // 停止当前上传；已经传完的部分留在服务端，重选同一个文件还能接着传。
+    function cancelUpload() {
+      const controller = uploadController;
+      uploadController = null;
+      uploadPromise = null;
+      uploadInfo = null;
+      pendingFile = null;
+      fileReadEpoch = null;
+      if (activeModal === overlay) previewButton.disabled = working;
+      if (controller) {
+        try {
+          controller.abort();
+        } catch {
+          // 取消失败不影响页面状态。
+        }
+      }
+    }
+
+    function uploadPercent(done, total) {
+      if (!total) return 0;
+      return Math.max(0, Math.min(100, Math.floor((Number(done) || 0) * 100 / total)));
+    }
+
+    async function startUpload(file) {
+      if (!file) return null;
+      const epoch = importEpoch;
+      const isZip = /\.zip$/i.test(file.name) || file.type === "application/zip";
+      if (uploadController) {
+        try {
+          uploadController.abort();
+        } catch {
+          // 旧上传已经结束或无法取消时忽略。
+        }
+      }
+      const controller = new AbortController();
+      uploadController = controller;
+      uploadInfo = null;
+      pendingFile = file;
+      fileReadEpoch = epoch;
+      previewButton.disabled = true;
+      sourceNote.textContent = "正在上传 " + file.name + " 0%（断了可以重新选同一个文件继续）";
+      const task = (async () => {
+        try {
+          const info = await uploadFile({
+            file,
+            signal: controller.signal,
+            onProgress: (done, total) => {
+              if (epoch !== importEpoch || activeModal !== overlay || controller !== uploadController) return;
+              sourceNote.textContent = "正在上传 " + file.name + " " + uploadPercent(done, total) + "%（断了可以重新选同一个文件继续）";
+            },
+          });
+          if (epoch !== importEpoch || activeModal !== overlay || controller !== uploadController) return null;
+          uploadInfo = info;
+          sourceNote.textContent = "已读入 " + file.name + (isZip
+            ? "：导出包里的素材和配图会一起进来。"
+            : "：只有文字，没有配图。");
+          say("已读入 " + file.name);
+          markUnpreviewed();
+          return info;
+        } catch (error) {
+          if (controller !== uploadController) return null;
+          if (epoch === importEpoch && activeModal === overlay && error && error.name !== "AbortError") {
+            const message = messageOf(error);
+            warn(message);
+            sourceNote.textContent = message;
+          }
+          return null;
+        } finally {
+          // 只收尾自己这一代上传；已经换上的新上传由它自己的 finally 负责。
+          if (uploadController === controller) {
+            uploadPromise = null;
+            if (fileReadEpoch === epoch) {
+              fileReadEpoch = null;
+              if (activeModal === overlay) previewButton.disabled = working;
+            }
+          }
+        }
+      })();
+      uploadPromise = task;
+      return task;
+    }
+
+    function ensureUploaded() {
+      if (uploadInfo && uploadInfo.completed) return Promise.resolve(uploadInfo);
+      if (!pendingFile) return Promise.resolve(null);
+      if (uploadPromise) return uploadPromise;
+      return startUpload(pendingFile);
+    }
+
     importArea.addEventListener("input", () => {
-      archive = "";
+      cancelUpload();
       folderPath = "";
       sourceNote.textContent = "";
       markUnpreviewed();
     });
     folderInput.addEventListener("input", () => {
+      cancelUpload();
       folderPath = "";
       sourceNote.textContent = "";
       markUnpreviewed();
@@ -1545,8 +1617,8 @@ export function renderStudio(root, ctx) {
         folderInput.focus();
         return;
       }
+      cancelUpload();
       folderPath = value;
-      archive = "";
       importArea.value = "";
       sourceNote.textContent = "已选文件夹 " + value + "：先预览看看里面能进来多少。";
       markUnpreviewed();
@@ -1557,44 +1629,28 @@ export function renderStudio(root, ctx) {
       const file = fileInput.files && fileInput.files[0];
       fileInput.value = "";
       if (!file) return;
-      // 读文件是异步的，读的时候用户可能已经改了内容或又选了另一个文件；
-      // 只有还是自己这一代，读回来的东西才准往输入框里写。
-      markUnpreviewed();
-      const epoch = importEpoch;
-      fileReadEpoch = epoch;
-      previewButton.disabled = true;
-      try {
-        folderPath = "";
-        if (/\.zip$/i.test(file.name) || file.type === "application/zip") {
-          const dataUrl = await readDataUrl(file);
-          if (epoch !== importEpoch || activeModal !== overlay) return;
-          archive = dataUrl;
-          importArea.value = "";
-          sourceNote.textContent = "已读入 " + file.name + "：导出包里的素材和配图会一起进来。";
-        } else {
-          const text = await readTextFile(file);
-          if (epoch !== importEpoch || activeModal !== overlay) return;
-          archive = "";
-          importArea.value = text;
-          sourceNote.textContent = "已读入 " + file.name + "：只有文字，没有配图。";
-        }
-        markUnpreviewed();
-        say("已读入 " + file.name);
-      } catch (error) {
-        if (epoch !== importEpoch || activeModal !== overlay) return;
-        warn(messageOf(error));
-      } finally {
-        if (fileReadEpoch === epoch) {
-          fileReadEpoch = null;
-          previewButton.disabled = working;
-        }
+      const isZip = /\.zip$/i.test(file.name) || file.type === "application/zip";
+      const isJson = /\.json$/i.test(file.name) || file.type === "application/json";
+      if (!isZip && !isJson) {
+        warn("只支持 .zip 或 .json 文件");
+        return;
       }
+      // 选新文件后旧预览立即作废；上传期间迟到的回调只认自己那一代。
+      markUnpreviewed();
+      folderPath = "";
+      importArea.value = "";
+      await startUpload(file);
     });
 
     async function runImport(apply) {
       if (working || fileReadEpoch !== null || activeModal !== overlay) return;
+      // 上传失败后点预览或导入，先把没传完的文件接着传完，不重复开新会话。
+      if (pendingFile && (!uploadInfo || !uploadInfo.completed)) {
+        await ensureUploaded();
+        if (activeModal !== overlay || !uploadInfo || !uploadInfo.completed) return;
+      }
       const text = importArea.value.trim();
-      if (!text && !archive && !folderPath) {
+      if (!text && !uploadInfo && !folderPath) {
         warn("先把 JSON 贴进来、选一个 .json / .zip，或者填本机文件夹路径");
         importArea.focus();
         return;
@@ -1616,10 +1672,11 @@ export function renderStudio(root, ctx) {
       try {
         const target = folderPath ? "/studio/import-folder" : "/studio/import";
         const overwrite = overwriteCheck.checked;
+        const usingUpload = !folderPath && Boolean(uploadInfo && uploadInfo.completed);
         const payload = folderPath
           ? { path: folderPath, apply, overwrite }
-          : archive
-            ? { archive, apply, overwrite }
+          : usingUpload
+            ? { upload_id: uploadInfo.upload_id, apply, overwrite }
             : { text, apply, overwrite };
         const data = assertOk(
           await api(target, {
@@ -1646,6 +1703,16 @@ export function renderStudio(root, ctx) {
         state.tab = "";
         memory.tab = "";
         applyList(data);
+        if (usingUpload && uploadInfo) {
+          const uploadedId = uploadInfo.upload_id;
+          const uploadedFile = pendingFile;
+          if (uploadedFile) forgetUpload(uploadedFile);
+          uploadInfo = null;
+          pendingFile = null;
+          uploadController = null;
+          // 正式导入已经用完这份上传文件；删不掉就交给 24 小时清理。
+          void deleteUpload({ uploadId: uploadedId });
+        }
         if (count) {
           let message = "导入了 " + count + " 条素材";
           if (pictures) message += "、" + pictures + " 张配图";
@@ -1670,7 +1737,7 @@ export function renderStudio(root, ctx) {
 
     overwriteCheck.addEventListener("change", () => {
       markUnpreviewed();
-      if (importArea.value.trim() || archive || folderPath) runImport(false);
+      if (importArea.value.trim() || uploadInfo || pendingFile || folderPath) runImport(false);
     });
 
     const overlay = el("div", {
@@ -1732,6 +1799,7 @@ export function renderStudio(root, ctx) {
 
     const close = () => {
       if (working) return;
+      cancelUpload();
       overlay.remove();
       if (activeModal === overlay) activeModal = null;
     };
@@ -1756,23 +1824,11 @@ export function renderStudio(root, ctx) {
 
   // -- 导出 ------------------------------------------------------------
 
-  // ctx.api 只解析 JSON，拿不到 zip；这里自己取一次 blob 再交给浏览器下载。
-  async function saveZip(response, filename) {
-    const type = String(response.headers.get("content-type") || "").toLowerCase();
-    if (type.includes("application/json")) {
-      const data = await response.json().catch(() => null);
-      throw new Error((data && (data.error || data.message)) || "导出没有成功（" + response.status + "）");
-    }
-    if (!response.ok) throw new Error("导出没有成功（" + response.status + "）");
-    const archive = await response.blob();
-    if (!archive.size) throw new Error("导出包是空的，重试一次试试");
-    const objectUrl = URL.createObjectURL(archive);
-    const link = el("a", { href: objectUrl, download: filename, class: "hidden" });
-    view.append(link);
-    link.click();
-    link.remove();
-    // 浏览器要等下载真的发出去，对象地址不能立刻回收。
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  // 导出先在服务端打包成文件，再由 transfer.js 分块续传下载；不再把整包读进页面内存。
+  function exportProgress(label) {
+    return (done, total) => {
+      if (total > 0) label.textContent = "下载中 " + Math.min(100, Math.floor((done * 100) / total)) + "%";
+    };
   }
 
   async function exportZip() {
@@ -1780,11 +1836,19 @@ export function renderStudio(root, ctx) {
     exportButton.disabled = true;
     exportLabel.textContent = "打包中…";
     try {
-      const response = await fetch(EXPORT_URL, { credentials: "same-origin" });
-      await saveZip(response, "studio-" + today() + ".zip");
-      say("导出文件开始下载");
+      const result = await downloadExport({
+        base: ctx.base,
+        body: { kind: "studio", ids: null },
+        filename: "studio-" + today() + ".zip",
+        onStatus: (info) => {
+          if (info.status === "running") exportLabel.textContent = "打包中…";
+          else if (info.status === "ready") exportLabel.textContent = "下载中…";
+        },
+        onProgress: exportProgress(exportLabel),
+      });
+      say(result.mode === "range" ? "导出文件已保存" : "导出文件开始下载");
     } catch (error) {
-      warn(messageOf(error));
+      if (!error || error.name !== "AbortError") warn(messageOf(error));
     } finally {
       exportButton.disabled = false;
       exportLabel.textContent = "导出全部";
@@ -1798,16 +1862,19 @@ export function renderStudio(root, ctx) {
     syncSelection();
     batchExportLabel.textContent = "打包中…";
     try {
-      const response = await fetch(EXPORT_SELECTED_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "same-origin",
-        body: JSON.stringify({ ids }),
+      const result = await downloadExport({
+        base: ctx.base,
+        body: { kind: "studio", ids },
+        filename: "studio-selected-" + today() + ".zip",
+        onStatus: (info) => {
+          if (info.status === "running") batchExportLabel.textContent = "打包中…";
+          else if (info.status === "ready") batchExportLabel.textContent = "下载中…";
+        },
+        onProgress: exportProgress(batchExportLabel),
       });
-      await saveZip(response, "studio-selected-" + today() + ".zip");
-      say("选中素材开始下载");
+      say(result.mode === "range" ? "选中素材已保存" : "选中素材开始下载");
     } catch (error) {
-      warn(messageOf(error));
+      if (!error || error.name !== "AbortError") warn(messageOf(error));
     } finally {
       exportingSelection = false;
       batchExportLabel.textContent = "导出选中";

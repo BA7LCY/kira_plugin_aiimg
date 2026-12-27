@@ -57,6 +57,7 @@ from .core import refs as refs_mod
 from .core import settings as settings_mod
 from .core import model_presets as models_mod
 from .core import studio as studio_mod
+from .core import transfers as transfers_mod
 from .core import tool_exposure
 from .core.chains import ChainItem
 from .core.debounce import Debouncer
@@ -395,7 +396,10 @@ class AIImagePlugin(BasePlugin):
         self._submission_done: set[asyncio.Future[None]] = set()
         # 全库读取、历史准备和导出线程都要在关闭存储前收齐。
         self._export_tasks: set[asyncio.Task] = set()
+        self._transfer_tasks: set[asyncio.Task] = set()
         self._api_io_tasks: set[asyncio.Task] = set()
+        self._transfers: transfers_mod.TransferStore | None = None
+        self._transfer_timer: asyncio.TimerHandle | None = None
         self._gallery_history_task: asyncio.Task[None] | None = None
         self._gallery_history_ready = False
         self._recovery_tasks: dict[str, asyncio.Task] = {}
@@ -473,6 +477,7 @@ class AIImagePlugin(BasePlugin):
         self._store = TaskStore(self._data_dir)
         self._temp_images = people_mod.TempImageRegistry(self._data_dir / "temporary-images")
         self._studio = studio_mod.StudioLibrary(self._data_dir)
+        self._transfers = transfers_mod.TransferStore(self._data_dir)
         self._gallery = ImageStore(self._data_dir, {
             "gallery": self._cfg("section_gallery"),
         })
@@ -568,6 +573,17 @@ class AIImagePlugin(BasePlugin):
                     await asyncio.to_thread(library.prune_orphan_images, startup=True)
                 except OSError:
                     logger.debug("[aiimg] 摄影棚孤儿配图检查未完成", exc_info=True)
+            transfers = self._transfers
+            if transfers is not None:
+                try:
+                    removed = await asyncio.to_thread(transfers.cleanup_expired)
+                    if removed["uploads"] or removed["exports"]:
+                        logger.info(
+                            "[aiimg] 启动清理过期传输：上传 %d 个、导出 %d 个",
+                            removed["uploads"], removed["exports"],
+                        )
+                except OSError:
+                    logger.debug("[aiimg] 过期传输清理未完成", exc_info=True)
 
         sweeping = asyncio.create_task(sweep())
         try:
@@ -584,6 +600,48 @@ class AIImagePlugin(BasePlugin):
         logger.debug(
             "[aiimg] 后台清理用时 %.0f 毫秒", (time.perf_counter() - started) * 1000
         )
+        if self._transfers is not None and self._transfers.has_entries():
+            self._schedule_transfer_cleanup()
+
+    def _schedule_transfer_cleanup(self, delay: float = 3600.0) -> None:
+        """有传输文件时才挂定时器；没有文件就不留空转任务。"""
+        if self._terminating or self._transfers is None:
+            return
+        if not self._transfers.has_entries():
+            return
+        timer = self._transfer_timer
+        if timer is not None and not timer.cancelled():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._transfer_timer = loop.call_later(max(0.0, float(delay)), self._start_transfer_cleanup)
+
+    def _start_transfer_cleanup(self) -> None:
+        self._transfer_timer = None
+        if self._terminating or self._transfers is None:
+            return
+        task = asyncio.create_task(self._cleanup_transfers())
+        self._transfer_tasks.add(task)
+        task.add_done_callback(self._transfer_tasks.discard)
+
+    async def _cleanup_transfers(self) -> None:
+        transfers = self._transfers
+        if transfers is None:
+            return
+        try:
+            removed = await self._run_api_io(transfers.cleanup_expired)
+            if removed["uploads"] or removed["exports"]:
+                logger.info(
+                    "[aiimg] 定时清理过期传输：上传 %d 个、导出 %d 个",
+                    removed["uploads"], removed["exports"],
+                )
+        except Exception as exc:
+            logger.warning("[aiimg] 过期传输清理失败：%s", type(exc).__name__)
+        finally:
+            if not self._terminating and transfers.has_entries():
+                self._schedule_transfer_cleanup()
 
     async def terminate(self):
         self._ready = False
@@ -610,6 +668,10 @@ class AIImagePlugin(BasePlugin):
         closing.result()
 
     async def _terminate_resources(self) -> None:
+        timer = self._transfer_timer
+        if timer is not None and not timer.cancelled():
+            timer.cancel()
+        self._transfer_timer = None
         housekeeping = getattr(self, "_housekeeping", None)
         if housekeeping is not None and not housekeeping.done():
             housekeeping.cancel()
@@ -637,6 +699,10 @@ class AIImagePlugin(BasePlugin):
         pending_api_io = list(self._api_io_tasks)
         if pending_api_io:
             await asyncio.gather(*pending_api_io, return_exceptions=True)
+        pending_transfers = list(self._transfer_tasks)
+        if pending_transfers:
+            await asyncio.gather(*pending_transfers, return_exceptions=True)
+            self._transfer_tasks.clear()
         pending_exports = list(self._export_tasks)
         if pending_exports:
             await asyncio.gather(*pending_exports, return_exceptions=True)
@@ -9363,6 +9429,11 @@ class AIImagePlugin(BasePlugin):
             handle = zipfile.ZipFile(io.BytesIO(raw))
         except zipfile.BadZipFile as exc:
             raise studio_mod.StudioError("这不是导出的压缩包，请选 .zip 文件") from exc
+        return AIImagePlugin._index_studio_zip(handle)
+
+    @staticmethod
+    def _index_studio_zip(handle: Any) -> tuple[Any, studio_mod.LazyMedia]:
+        """登记 ZIP 文档与图片索引；图片仍然只在导入单条时按需解压。"""
         names: list[str] = []
         index: dict[str, int] = {}
         try:
@@ -9399,6 +9470,24 @@ class AIImagePlugin(BasePlugin):
         # 把常驻内存从「所有图片之和」降到「单张图片」。
         images = studio_mod.LazyMedia(index, handle.read, close=handle.close)
         return document, images
+
+    @staticmethod
+    def _read_studio_archive_path(path: Path) -> tuple[Any, studio_mod.LazyMedia]:
+        """从已落盘的传输文件读取 ZIP，不再经过 base64 或整包 bytes。"""
+        import zipfile
+
+        try:
+            handle = zipfile.ZipFile(path)
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise studio_mod.StudioError("这不是导出的压缩包，请选 .zip 文件") from exc
+        return AIImagePlugin._index_studio_zip(handle)
+
+    @staticmethod
+    def _read_studio_json_path(path: Path) -> Any:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            raise studio_mod.StudioError("导入的 JSON 读不出来，请检查文件内容") from exc
 
     @staticmethod
     def _read_studio_folder(folder: Any) -> tuple[Any, studio_mod.LazyMedia]:
@@ -9618,7 +9707,30 @@ class AIImagePlugin(BasePlugin):
         body = payload if isinstance(payload, dict) else {}
         document = body.get("text")
         images: studio_mod.LazyMedia = studio_mod.LazyMedia({}, lambda name: b"")
-        if body.get("archive"):
+        upload_id = str(body.get("upload_id") or "").strip()
+        if upload_id:
+            store = self._transfer_store()
+            if store is None:
+                return self._transfer_json({"ok": False, "error": "插件未就绪或正在停止"}, 503)
+            try:
+                meta, path = await self._run_api_io(store.resolve_upload, upload_id)
+            except transfers_mod.TransferError as exc:
+                return self._transfer_error_response(exc)
+            except OSError:
+                logger.warning("[aiimg] 读取上传文件失败", exc_info=True)
+                return self._transfer_json({"ok": False, "error": "上传文件读不出来，请重新上传"}, 507)
+            try:
+                if meta.get("kind") == "archive":
+                    document, images = await asyncio.to_thread(
+                        self._read_studio_archive_path, path
+                    )
+                elif meta.get("kind") == "json":
+                    document = await asyncio.to_thread(self._read_studio_json_path, path)
+                else:
+                    return self._transfer_json({"ok": False, "error": "只支持 .zip 或 .json 文件"}, 415)
+            except studio_mod.StudioError as exc:
+                return {"ok": False, "error": str(exc)}
+        elif body.get("archive"):
             try:
                 document, images = await asyncio.to_thread(
                     self._read_studio_archive, body.get("archive")
@@ -9667,18 +9779,25 @@ class AIImagePlugin(BasePlugin):
                 images.close()
 
     def _studio_export_zip(
-        self, library: studio_mod.StudioLibrary, items: Sequence[studio_mod.Fragment], output: BinaryIO
+        self,
+        library: studio_mod.StudioLibrary,
+        items: Sequence[studio_mod.Fragment],
+        output: BinaryIO,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> None:
         """分块将原配图和兼容格式的清单写进本次导出的磁盘 ZIP。"""
         import io
         import zipfile
 
+        cancelled = cancel_check or (lambda: False)
         document = studio_mod.export_document(items)
         by_id = {item.id: item for item in items}
         packed = 0
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
             rows = [*document.get("presets", []), *document.get("fragments", [])]
             for row in rows:
+                if cancelled():
+                    raise transfers_mod.ExportCancelled("导出已取消")
                 item = by_id.get(str(row.get("id") or ""))
                 if item is None or not item.has_image:
                     continue
@@ -9689,9 +9808,22 @@ class AIImagePlugin(BasePlugin):
                 arcname = f"images/{source.name}"
                 row["image"] = arcname
                 row["use_image"] = bool(item.use_image)
-                # 图片本身已经压过，再 deflate 一遍只是白费时间。
-                archive.write(source, arcname, compress_type=zipfile.ZIP_STORED)
+                # 图片本身已经压过；分块流式写盘，弱网取消时不必等整张大图写完。
+                entry_info = zipfile.ZipInfo.from_file(source, arcname)
+                entry_info.compress_type = zipfile.ZIP_STORED
+                with source.open("rb") as reader, archive.open(
+                    entry_info, "w", force_zip64=True
+                ) as entry:
+                    while True:
+                        if cancelled():
+                            raise transfers_mod.ExportCancelled("导出已取消")
+                        chunk = reader.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        entry.write(chunk)
                 packed += 1
+            if cancelled():
+                raise transfers_mod.ExportCancelled("导出已取消")
             with io.TextIOWrapper(
                 archive.open("studio.json", "w", force_zip64=True), encoding="utf-8", newline="\n"
             ) as payload:
@@ -9746,6 +9878,337 @@ class AIImagePlugin(BasePlugin):
     async def api_studio_export_selected(self, payload: dict | None = None):
         ids = payload.get("ids") if isinstance(payload, dict) else None
         return await self._studio_export_response(ids, selected=True)
+
+    # -- 传输：分块上传与可续传导出 ---------------------------------------
+
+    def _transfer_store(self) -> transfers_mod.TransferStore | None:
+        if self._terminating or not self._ready:
+            return None
+        return self._transfers
+
+    @staticmethod
+    def _transfer_json(
+        payload: dict[str, Any], status_code: int = 200, headers: dict[str, str] | None = None,
+    ):
+        from fastapi.responses import JSONResponse
+
+        return JSONResponse(payload, status_code=status_code, headers=headers)
+
+    @classmethod
+    def _transfer_error_response(cls, exc: transfers_mod.TransferError):
+        headers: dict[str, str] = {}
+        if exc.offset is not None:
+            headers["X-Upload-Offset"] = str(exc.offset)
+        return cls._transfer_json(exc.to_dict(), exc.status_code, headers or None)
+
+    @staticmethod
+    def _discard_transfer_archive(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @register.api(method="POST", path="/aiimg/transfers/uploads", auth=True, summary="创建分块上传")
+    async def api_transfer_upload_create(self, payload: dict | None = None):
+        store = self._transfer_store()
+        if store is None:
+            return self._transfer_json({"ok": False, "error": "插件未就绪或正在停止"}, 503)
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            info = await self._run_api_io(store.create_upload, body.get("filename"), body.get("size"))
+        except transfers_mod.TransferError as exc:
+            return self._transfer_error_response(exc)
+        except OSError:
+            logger.warning("[aiimg] 创建上传会话失败", exc_info=True)
+            return self._transfer_json({"ok": False, "error": "创建上传失败，请稍后重试"}, 507)
+        self._schedule_transfer_cleanup()
+        return self._transfer_json(info, 201, {"X-Upload-Offset": str(info.get("offset", 0))})
+
+    @register.api(method="GET", path="/aiimg/transfers/uploads/{upload_id}", auth=True, summary="查询上传进度")
+    async def api_transfer_upload_status(self, upload_id: str):
+        store = self._transfer_store()
+        if store is None:
+            return self._transfer_json({"ok": False, "error": "插件未就绪或正在停止"}, 503)
+        try:
+            info = await self._run_api_io(store.get_upload, upload_id)
+        except transfers_mod.TransferError as exc:
+            return self._transfer_error_response(exc)
+        except OSError:
+            logger.warning("[aiimg] 查询上传进度失败", exc_info=True)
+            return self._transfer_json({"ok": False, "error": "上传记录读不出来，请重新上传"}, 507)
+        return self._transfer_json(info, 200, {"X-Upload-Offset": str(info.get("offset", 0))})
+
+    @register.api(method="PUT", path="/aiimg/transfers/uploads/{upload_id}", auth=True, summary="上传文件分块")
+    async def api_transfer_upload_chunk(self, request: kira_runtime.WebRequest, upload_id: str):
+        from starlette.requests import ClientDisconnect
+
+        store = self._transfer_store()
+        if store is None:
+            return self._transfer_json({"ok": False, "error": "插件未就绪或正在停止"}, 503)
+        try:
+            lock = store.upload_lock(upload_id)
+        except transfers_mod.TransferError as exc:
+            return self._transfer_error_response(exc)
+        raw_offset = request.headers.get("x-upload-offset")
+        try:
+            offset = int(str(raw_offset))
+        except (TypeError, ValueError):
+            return self._transfer_json({"ok": False, "error": "缺少有效的 X-Upload-Offset"}, 400)
+        if offset < 0:
+            return self._transfer_json({"ok": False, "error": "上传位置无效"}, 400)
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                if int(declared) > transfers_mod.MAX_UPLOAD_CHUNK_BYTES:
+                    return self._transfer_json({"ok": False, "error": "单次上传块太大，请减少分块大小"}, 413)
+            except ValueError:
+                pass
+        async with lock:
+            if self._terminating:
+                return self._transfer_json({"ok": False, "error": "插件正在停止，暂时不能上传"}, 503)
+            try:
+                await self._run_api_io(store.get_upload, upload_id)
+            except transfers_mod.TransferError as exc:
+                return self._transfer_error_response(exc)
+            except OSError:
+                logger.warning("[aiimg] 读取上传进度失败", exc_info=True)
+                return self._transfer_json({"ok": False, "error": "上传记录读不出来，请重新上传"}, 507)
+            buffer = bytearray()
+            try:
+                async for piece in request.stream():
+                    if not piece:
+                        continue
+                    if len(buffer) + len(piece) > transfers_mod.MAX_UPLOAD_CHUNK_BYTES:
+                        return self._transfer_json({"ok": False, "error": "单次上传块太大，请减少分块大小"}, 413)
+                    buffer.extend(piece)
+            except ClientDisconnect:
+                return self._transfer_json({"ok": False, "error": "上传中断，请从已上传位置继续"}, 499)
+            try:
+                info = await self._run_api_io(store.append_upload, upload_id, offset, bytes(buffer))
+            except transfers_mod.TransferError as exc:
+                return self._transfer_error_response(exc)
+            except OSError:
+                logger.warning("[aiimg] 写入上传分块失败", exc_info=True)
+                return self._transfer_json({"ok": False, "error": "上传内容写不进去，请稍后重试"}, 507)
+            return self._transfer_json(info, 200, {"X-Upload-Offset": str(info.get("offset", 0))})
+
+    @register.api(method="DELETE", path="/aiimg/transfers/uploads/{upload_id}", auth=True, summary="取消上传")
+    async def api_transfer_upload_delete(self, upload_id: str):
+        store = self._transfer_store()
+        if store is None:
+            return self._transfer_json({"ok": False, "error": "插件未就绪或正在停止"}, 503)
+        try:
+            await self._run_api_io(store.delete_upload, upload_id)
+        except transfers_mod.TransferError as exc:
+            return self._transfer_error_response(exc)
+        except OSError:
+            logger.warning("[aiimg] 删除上传会话失败", exc_info=True)
+            return self._transfer_json({"ok": False, "error": "上传记录删不掉，请稍后再试"}, 507)
+        return self._transfer_json({"ok": True, "upload_id": upload_id, "deleted": True})
+
+    @register.api(method="POST", path="/aiimg/transfers/exports", auth=True, summary="创建可续传导出任务")
+    async def api_transfer_export_create(self, payload: dict | None = None):
+        store = self._transfer_store()
+        if store is None:
+            return self._transfer_json({"ok": False, "error": "插件未就绪或正在停止"}, 503)
+        body = payload if isinstance(payload, dict) else {}
+        kind = str(body.get("kind") or "").strip().lower()
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        if kind == "gallery":
+            raw = body.get("filters") if isinstance(body.get("filters"), dict) else {}
+            try:
+                filters = self._gallery_request_filters(
+                    str(raw.get("q") or ""), str(raw.get("kind") or ""),
+                    raw.get("favorite", -1), str(raw.get("sort") or "new"),
+                    str(raw.get("date_from") or ""), str(raw.get("date_to") or ""),
+                    str(raw.get("batch") or ""), str(raw.get("model") or ""),
+                )
+            except ValueError as exc:
+                return self._transfer_json({"ok": False, "error": str(exc)}, 422)
+            options = {"filters": filters}
+            filename = f"aiimg-gallery-{stamp}.zip"
+            if self._gallery is None:
+                return self._transfer_json({"ok": False, "error": "插件未就绪"}, 503)
+        elif kind == "studio":
+            if self._studio is None:
+                return self._transfer_json({"ok": False, "error": "插件未就绪"}, 503)
+            raw_ids = body.get("ids")
+            if raw_ids is None:
+                ids = None
+            elif isinstance(raw_ids, (list, tuple)):
+                ids = []
+                for value in raw_ids:
+                    text = str(value or "").strip()
+                    if text and text not in ids:
+                        ids.append(text)
+                if not ids:
+                    return self._transfer_json({"ok": False, "error": "没有选中素材"}, 400)
+            else:
+                return self._transfer_json({"ok": False, "error": "ids 必须是数组或留空"}, 400)
+            options = {"ids": ids}
+            filename = f"studio-{stamp}.zip"
+        else:
+            return self._transfer_json({"ok": False, "error": "不支持的导出类型"}, 400)
+        try:
+            job = await self._run_api_io(store.create_export, kind, filename)
+        except transfers_mod.TransferError as exc:
+            return self._transfer_error_response(exc)
+        except OSError:
+            logger.warning("[aiimg] 创建导出任务失败", exc_info=True)
+            return self._transfer_json({"ok": False, "error": "创建导出任务失败，请稍后重试"}, 507)
+        export_id = str(job["export_id"])
+        store.begin_export_work(export_id)
+        try:
+            task = asyncio.create_task(self._run_transfer_export_job(export_id, kind, options))
+        except Exception:
+            store.end_export_work(export_id)
+            logger.warning("[aiimg] 启动导出任务失败", exc_info=True)
+            try:
+                await self._run_api_io(
+                    lambda: store.finish_export(
+                        export_id, status="failed", error="导出任务没有启动"
+                    )
+                )
+            except Exception:
+                logger.warning("[aiimg] 回收未启动的导出任务失败", exc_info=True)
+            return self._transfer_json({"ok": False, "error": "导出任务没有启动，请稍后重试"}, 503)
+        self._export_tasks.add(task)
+        task.add_done_callback(self._export_tasks.discard)
+        self._schedule_transfer_cleanup()
+        return self._transfer_json(job, 202)
+
+    @register.api(method="GET", path="/aiimg/transfers/exports/{export_id}", auth=True, summary="查询导出任务")
+    async def api_transfer_export_status(self, export_id: str):
+        store = self._transfer_store()
+        if store is None:
+            return self._transfer_json({"ok": False, "error": "插件未就绪或正在停止"}, 503)
+        try:
+            info = await self._run_api_io(store.get_export, export_id)
+        except transfers_mod.TransferError as exc:
+            return self._transfer_error_response(exc)
+        except OSError:
+            logger.warning("[aiimg] 查询导出任务失败", exc_info=True)
+            return self._transfer_json({"ok": False, "error": "导出记录读不出来，请稍后再试"}, 507)
+        return self._transfer_json(info)
+
+    @register.api(
+        method="GET", path="/aiimg/transfers/exports/{export_id}/file", auth=True,
+        summary="下载导出文件（支持断点续传）",
+    )
+    async def api_transfer_export_file(self, export_id: str):
+        from fastapi.responses import FileResponse
+
+        store = self._transfer_store()
+        if store is None:
+            return self._transfer_json({"ok": False, "error": "插件未就绪或正在停止"}, 503)
+        try:
+            info, path = await self._run_api_io(store.prepare_download, export_id)
+        except transfers_mod.TransferError as exc:
+            return self._transfer_error_response(exc)
+        except OSError:
+            logger.warning("[aiimg] 读取导出文件失败", exc_info=True)
+            return self._transfer_json({"ok": False, "error": "导出文件读不出来，请稍后再试"}, 507)
+
+        class _TransferDownloadResponse(FileResponse):
+            async def __call__(self, scope, receive, send):
+                async def send_standard_range(message):
+                    # Starlette 0.50 的 416 头少了 bytes 前缀，这里补成标准格式。
+                    if message.get("type") == "http.response.start" and message.get("status") == 416:
+                        headers = []
+                        for key, value in message.get("headers", []):
+                            if key.lower() == b"content-range" and value.startswith(b"*/"):
+                                value = b"bytes " + value
+                            headers.append((key, value))
+                        message = {**message, "headers": headers}
+                    await send(message)
+
+                try:
+                    await super().__call__(scope, receive, send_standard_range)
+                finally:
+                    store.end_download(export_id)
+
+        try:
+            return _TransferDownloadResponse(
+                path, media_type="application/zip", filename=info["filename"],
+                headers={"Cache-Control": "no-store"},
+            )
+        except Exception:
+            store.end_download(export_id)
+            logger.warning("[aiimg] 初始化导出文件响应失败", exc_info=True)
+            return self._transfer_json({"ok": False, "error": "导出文件暂时打不开，请稍后再试"}, 507)
+
+    @register.api(method="DELETE", path="/aiimg/transfers/exports/{export_id}", auth=True, summary="取消或删除导出")
+    async def api_transfer_export_delete(self, export_id: str):
+        store = self._transfer_store()
+        if store is None:
+            return self._transfer_json({"ok": False, "error": "插件未就绪或正在停止"}, 503)
+        try:
+            result = await self._run_api_io(store.cancel_export, export_id)
+        except transfers_mod.TransferError as exc:
+            return self._transfer_error_response(exc)
+        except OSError:
+            logger.warning("[aiimg] 取消导出失败", exc_info=True)
+            return self._transfer_json({"ok": False, "error": "导出记录删不掉，请稍后再试"}, 507)
+        return self._transfer_json(result)
+
+    def _transfer_studio_export(
+        self, library: studio_mod.StudioLibrary, ids: list[str] | None, archive: Path,
+        cancel_check: Callable[[], bool],
+    ) -> None:
+        items = library.items()
+        if ids is not None:
+            wanted = set(ids)
+            items = [item for item in items if item.id in wanted]
+            if not items:
+                raise studio_mod.StudioError("选中的素材已经不在了，刷新一下")
+        with archive.open("xb") as output:
+            self._studio_export_zip(library, items, output, cancel_check=cancel_check)
+
+    async def _run_transfer_export_job(self, export_id: str, kind: str, options: dict[str, Any]) -> None:
+        store = self._transfers
+        if store is None:
+            return
+        archive = store.export_archive(export_id)
+        last_check = [0.0]
+
+        def cancelled() -> bool:
+            now = time.monotonic()
+            if now - last_check[0] < 0.25:
+                return False
+            last_check[0] = now
+            return store.is_export_cancelled(export_id)
+
+        try:
+            if kind == "gallery":
+                if self._gallery is None:
+                    raise RuntimeError("图库未就绪")
+                await self._ensure_gallery_history()
+                await self._run_gallery_worker(
+                    gallery_export_mod.export_gallery, self._gallery, archive,
+                    cancel_check=cancelled, **options["filters"],
+                )
+            else:
+                result = await self._run_studio_api(
+                    self._transfer_studio_export, options.get("ids"), archive, cancelled, worker=True,
+                )
+                if isinstance(result, dict):
+                    raise RuntimeError(str(result.get("error") or "摄影棚导出失败"))
+            size = archive.stat().st_size
+            store.finish_export(export_id, status="ready", size=size)
+        except transfers_mod.ExportCancelled:
+            self._discard_transfer_archive(archive)
+            store.finish_export(export_id, status="failed", error="导出已取消")
+        except asyncio.CancelledError:
+            self._discard_transfer_archive(archive)
+            store.finish_export(export_id, status="failed", error="插件停止，导出已取消")
+            raise
+        except Exception as exc:
+            self._discard_transfer_archive(archive)
+            logger.warning("[aiimg] 传输导出失败（%s）", type(exc).__name__)
+            store.finish_export(export_id, status="failed", error="导出失败，请稍后重试")
+        finally:
+            store.end_export_work(export_id)
+            self._schedule_transfer_cleanup()
 
     @register.api(method="GET", path="/aiimg/files", auth=True, summary="合影人物参考图列表")
     async def api_files(self):
