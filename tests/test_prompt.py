@@ -222,7 +222,11 @@ def test_reference_note_skips_the_roles_the_cast_already_covers():
 def test_identity_lock_puts_one_line_on_top_of_the_prompt():
     locked = identity_lock("坐在窗边", [2, 3]).split("\n")
     assert locked == [
-        "人物面部锁定：第2、3张图里人物的脸型和五官固定住，成片保持同一个人。",
+        "人物面部锁定：保持第2、3张图里人物的脸型、面部骨骼轮廓、五官形状及比例、眼型、眼距和个人辨识度一致，"
+        "成片保持同一个人。默认保留人物原有的外貌特征；"
+        "当本次要求明确指定其它造型、改变外观或进行Cosplay时，"
+        "发型、发色、虹膜颜色、妆容、头饰及配饰按照本次要求和对应造型参考图呈现，"
+        "这些可改变的外观特征不属于人脸身份锁定范围。",
         "坐在窗边",
         QUALITY_LINE,
     ]
@@ -232,11 +236,21 @@ def test_identity_lock_reapplying_moves_the_line_and_keeps_one_copy():
     once = identity_lock("坐在窗边", [1])
     assert identity_lock(once, [1]) == once
     moved = identity_lock(once, [4]).split("\n")
-    assert moved[0].startswith(IDENTITY_LOCK_START + "第4张图")
+    assert moved[0].startswith(IDENTITY_LOCK_START + "保持第4张图")
     assert moved[-2] == "坐在窗边"
     assert moved[-1] == QUALITY_LINE
     assert sum(1 for line in moved if line.startswith(IDENTITY_LOCK_START)) == 1
     assert sum(1 for line in moved if line.startswith(QUALITY_START)) == 1
+
+
+def test_identity_lock_replaces_legacy_header_and_preserves_cosplay_request():
+    old = "人物面部锁定：第1张图里人物的脸型和五官固定住，成片保持同一个人。"
+    request = "按第1张图的角色做Cosplay，戴金色假发和蓝色美瞳。"
+    updated = identity_lock(f"{old}\n{request}", [2])
+    assert updated.splitlines() == [identity_lock_lines([2]), request, QUALITY_LINE]
+    assert "默认保留人物原有的外貌特征" in updated
+    assert "发型、发色、虹膜颜色" in updated
+    assert identity_lock(updated, [2]) == updated
 
 
 def test_identity_lock_multi_person_drops_the_slot_numbers():

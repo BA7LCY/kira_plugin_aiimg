@@ -91,6 +91,18 @@ CONCERN_WORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+def allowed_categories(value: list[str] | None) -> frozenset[str] | None:
+    """None keeps the legacy roll; an empty set disables automatic picks."""
+    if value is None or value == ["all"]:
+        return None
+    if not isinstance(value, list) or any(not isinstance(v, str) or v not in CATEGORIES for v in value):
+        raise ValueError(
+            'studio_random 请填分类数组（' + '、'.join(CATEGORIES) + '），'
+            '不自动抽取填 []，全部允许请单独填 ["all"]。'
+        )
+    return frozenset(value)
+
+
 def chances(section: Mapping[str, Any] | None) -> dict[str, int]:
     """读取各分类概率，缺省使用默认值，并限制到 0–100。"""
     values = section if isinstance(section, Mapping) else {}

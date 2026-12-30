@@ -2562,7 +2562,8 @@ async def test_each_batch_entry_gets_its_own_studio_block_and_references(
     await plugin.initialize()
     rolled = iter(["棚一", "棚二"])
 
-    def fake_block(text, people, look, *, edit_original=False):
+    def fake_block(text, people, look, *, edit_original=False, categories=None, user_text=""):
+        assert categories is None
         return next(rolled), [{"name": "素材"}], []
 
     async def fake_references(event, pairs, **kwargs):
@@ -2991,9 +2992,8 @@ async def test_selfie_runner_explains_only_the_extra_reference(plugin_module, tm
     final_prompt = record.extra["final_prompt"]
     # 自拍提示词由「身份锁定段 + 自拍前缀（含用户原话）+ 拍摄策略 + 参考图说明」组成。
     # 不逐行比对全文，只锁定这几件事：身份锁在第 1 张图、只额外标注服装图、用户原话在文里。
-    assert final_prompt.split("\n")[0] == (
-        "人物面部锁定：第1张图里人物的脸型和五官固定住，成片保持同一个人。"
-    )
+    assert final_prompt.split("\n")[0].startswith("人物面部锁定：保持第1张图里人物的脸型")
+    assert "发型、发色、虹膜颜色" in final_prompt.split("\n")[0]
     assert "坐在窗边" in final_prompt
     assert "请根据人物参考图创作一张符合用户要求的人像图片：" in final_prompt
     assert "拍摄设备一致性" in final_prompt
@@ -3031,9 +3031,8 @@ async def test_selfie_runner_keeps_only_the_lock_and_the_prompt(plugin_module, t
 
     assert sent["images"] == [persona]
     final_prompt = record.extra["final_prompt"]
-    assert final_prompt.split("\n")[0] == (
-        "人物面部锁定：第1张图里人物的脸型和五官固定住，成片保持同一个人。"
-    )
+    assert final_prompt.split("\n")[0].startswith("人物面部锁定：保持第1张图里人物的脸型")
+    assert "发型、发色、虹膜颜色" in final_prompt.split("\n")[0]
     assert "坐在窗边" in final_prompt
     assert "请根据人物参考图创作一张符合用户要求的人像图片：" in final_prompt
     assert "拍摄设备一致性" in final_prompt
@@ -3102,12 +3101,13 @@ async def test_selfie_runner_uses_the_selfie_prompt_prefix(plugin_module, tmp_pa
     final_prompt = record.extra["final_prompt"]
     layers = record.extra["prompt_layers"]
     assert sent["images"] == [persona]
-    assert "自拍前缀：自然光，别举手机。" in final_prompt
+    assert final_prompt.count("自拍前缀：自然光，别举手机。") == 1
+    assert final_prompt.count(QUALITY_LINE) == 1
     assert "拍摄设备一致性" in final_prompt
     assert layers[1]["name"] == "selfie_prefix"
     assert layers[1]["source"] == "plugin_config"
     assert "自拍前缀：自然光，别举手机。" in layers[1]["text"]
-    assert final_prompt.split("\n")[0].startswith("人物面部锁定：第1张图")
+    assert final_prompt.split("\n")[0].startswith("人物面部锁定：保持第1张图")
     assert [layer["name"] for layer in layers] == [
         "user_prompt",
         "selfie_prefix",
@@ -4012,9 +4012,8 @@ def test_reference_prompt_pins_the_person_slots_only(plugin_module, tmp_path):
     )
     assert prefix is None
     lines = text.split("\n")
-    assert lines[0] == (
-        "人物面部锁定：第2张图里人物的脸型和五官固定住，成片保持同一个人。"
-    )
+    assert lines[0].startswith("人物面部锁定：保持第2张图里人物的脸型")
+    assert "发型、发色、虹膜颜色" in lines[0]
     # 改原图时不加「单人限定」：原图里的其他人不该被这句删掉。
     assert lines[1] == "肢体完整自然：可见时左右手、左右脚各一，手臂从肩到手腕连贯连接，手指数量正常，不出现多余的手或手指。"
     assert lines[2] == "左右方向正确：不重复出现同一侧的手或脚，关节自然弯曲，不出现反折或错位的四肢。"
@@ -4372,7 +4371,7 @@ async def test_edit_runner_does_not_add_a_standalone_prefix_to_an_edited_origina
     ]
     assert "自拍前缀不该出现在改图里" not in final_prompt
     assert "把这件衣服改成红色" in final_prompt
-    assert final_prompt.split("\n")[0].startswith("人物面部锁定：第2张图")
+    assert final_prompt.split("\n")[0].startswith("人物面部锁定：保持第2张图")
     assert "参考图 1：待修改的原图" in final_prompt
 
 

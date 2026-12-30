@@ -127,8 +127,8 @@ async def test_ordinary_chat_keeps_every_field_without_shared_mutations(plugin_m
             source = next(item for item in registered if item.name == tool.name)
             assert tool is not source and tool._func is source._func
     assert _json_size(original.tool_set.to_list()) == before
-    assert len(_properties(original, "generate_image")) == 22
-    assert len(_properties(original, "edit_image")) == 24
+    assert len(_properties(original, "generate_image")) == 23
+    assert len(_properties(original, "edit_image")) == 25
 
 
 async def test_named_model_and_preset_are_compact_without_changing_backend(plugin_module, tmp_path):
@@ -244,7 +244,7 @@ async def test_query_tools_appear_only_when_asked_and_fields_stay_typed(plugin_m
                 assert projected["enum"] == source[field]["enum"], (tool, field)
             else:
                 assert "enum" not in projected, (tool, field)
-            if field in basic[tool]:
+            if field in basic[tool] or field == "studio_random":
                 assert projected["description"], (tool, field)
             else:
                 assert "description" not in projected, (tool, field)

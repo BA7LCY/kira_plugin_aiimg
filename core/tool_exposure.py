@@ -16,24 +16,22 @@ _IMAGE_FIELDS = {
 }
 # 枚举值不直观、填错就会坏的字段保留可选值；其余枚举交给服务端校验。
 _ENUM_FIELDS = ("quality", "background", "output_format")
-_SPEAK_AFTER_TOOL = "调用本工具时别先写接单话术，等返回后再统一回复。"
+_SPEAK_AFTER_TOOL = "别先写接单话术，等返回后再统一回复。"
 _IMAGE_DESCRIPTIONS = {
-    "generate_image": "按原话画新图，不补画面；只用本工具，别用同名生图工具。要几张填 count，一次调用内部出，别逐张调。要本人出镜用 edit_image 填 selfie。"
-                       + _SPEAK_AFTER_TOOL,
-    "edit_image": "改原图、自拍、点名人物都用这个。要几张填 count，一次调用内部出，别逐张调。不写人物长相，只写要改的动作和场景。"
-                  + _SPEAK_AFTER_TOOL,
+    "generate_image": "新图只用此工具，不补细节。多张用count一次调；自拍用edit_image。" + _SPEAK_AFTER_TOOL,
+    "edit_image": "改图、自拍、点名人物；不写长相。多张用count一次调。" + _SPEAK_AFTER_TOOL,
 }
 _SHORT_FIELDS = {
-    "prompt": "照原话写画什么或改什么。",
-    "model": "点名才填，照抄别名或 ID。",
-    "aspect_ratio": "画幅比例，如 3:4。",
-    "count": "要几张（1 到上限）。",
-    "prompts": "多条画面，一条一项。",
-    "image": "reply/latest/编号。",
-    "selfie": "自拍填 true，插件加人设图。",
-    "output_format": "要 GIF 动图填 gif，其余填 png/jpeg/webp/svg。",
-    "frame_count": "GIF 帧数 2-64，默认 9。",
-    "frame_duration_ms": "GIF 每帧毫秒 20-2000，默认 200。",
+    "prompt": "照原话",
+    "model": "点名才填别名或ID",
+    "aspect_ratio": "如3:4",
+    "count": "要几张，1 到上限",
+    "prompts": "多条画面",
+    "image": "reply/latest/编号",
+    "selfie": "自拍用人设图",
+    "output_format": "动图填gif",
+    "frame_count": "GIF 2-64帧",
+    "frame_duration_ms": "每帧20-2000毫秒",
 }
 # 名单注入用另一组触发词：它只决定要不要告诉模型库里有什么，不参与字段可见性。
 _PEOPLE_CUES = re.compile(
@@ -132,6 +130,11 @@ def image_schema(name: str, schema: dict, *, casting_intent: bool = False) -> tu
             kept = {key: deepcopy(items[key]) for key in ("type", "enum") if key in items}
             if kept:
                 spec["items"] = kept
+        if field == "studio_random":
+            spec["description"] = (
+                "只随机未指定分类，复刻填[]，cos避开发型衣服" if name == "edit_image"
+                else "多图可随机的画面分类，[]禁抽"
+            )
         if field in basic and field in _SHORT_FIELDS:
             spec["description"] = _SHORT_FIELDS[field]
         result["properties"][field] = spec

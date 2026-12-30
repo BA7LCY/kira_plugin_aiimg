@@ -346,6 +346,17 @@ def _looks_like_image(data: bytes) -> bool:
     return True
 
 
+def _studio_random_schema() -> dict:
+    return {
+        "type": "array",
+        "items": {"type": "string", "enum": [*studio_mod.CATEGORIES, "all"]},
+        "description": (
+            '摄影棚自动随机只允许未指定的分类，交给随机的部分不要再写死。'
+            'Cosplay 避开发型和服装，复刻整图填 []；省略或 ["all"] 沿用原规则。用户主动要求抽取优先。'
+        ),
+    }
+
+
 # 自拍没有画面描述时的默认提示词：只用于自拍，避免模型为了填必填参数自己编场景。
 _SELFIE_DEFAULT_PROMPT = "自然真实的人像照片"
 
@@ -2333,6 +2344,7 @@ class AIImagePlugin(BasePlugin):
         params={
             "type": "object",
             "properties": {
+                "studio_random": _studio_random_schema(),
                 "prompt": {
                     "type": "string",
                     "description": "图片内容描述；用户没给画面细节就留空或只重复原话，不要自行补场景、穿搭、光线、表情、镜头或动作；给 prompts 或 brief 时可以留空",
@@ -2447,6 +2459,7 @@ class AIImagePlugin(BasePlugin):
         strict: bool | None = None,
         selfie: bool = False,
         people: list[str] | None = None,
+        studio_random: list[str] | None = None,
     ) -> str:
         # 弱模型常把 selfie / people 塞进文生图入口（那本是自拍和改图的参数）。
         # 照原话改道即可，别让原生 TypeError 把它逼去别的插件出图。
@@ -2462,6 +2475,7 @@ class AIImagePlugin(BasePlugin):
                 preset=preset,
                 people=people,
                 selfie=bool(selfie),
+                studio_random=studio_random,
                 count=count,
                 prompts=prompts,
                 brief=brief,
@@ -2477,6 +2491,10 @@ class AIImagePlugin(BasePlugin):
                 strict=strict,
             )
         # 原话要指定的人出镜时，纯文生图拿不到人设或人物库参考图，先指路改道。
+        try:
+            categories = dice_mod.allowed_categories(studio_random)
+        except ValueError as exc:
+            return self._denied("generate_image", str(exc))
         turn_text = kira_runtime.current_user_text(event)
         if people_mod.has_cast_cue(turn_text):
             # 只有真要参考图时才构造拒绝；构造会打一行「拒绝」日志，白构造就是假报错。
@@ -2557,6 +2575,7 @@ class AIImagePlugin(BasePlugin):
                 prompts=prompts,
                 brief=brief,
                 count=count,
+                categories=categories,
                 provider=provider,
                 size=size,
                 aspect_ratio=aspect_ratio,
@@ -2625,6 +2644,7 @@ class AIImagePlugin(BasePlugin):
         params={
             "type": "object",
             "properties": {
+                "studio_random": _studio_random_schema(),
                 "prompt": {
                     "type": "string",
                     "description": "改图要写清要改什么；自拍时用户没描述画面就留空，不要自行补场景、穿搭、光线、表情、镜头或动作，插件会补默认画面",
@@ -2745,6 +2765,7 @@ class AIImagePlugin(BasePlugin):
         feedback: str = "",
         model: str = "",
         strict: bool | None = None,
+        studio_random: list[str] | None = None,
     ) -> str:
         kind = "generate_selfie" if selfie else "edit_image"
         turn_text = kira_runtime.current_user_text(event)
@@ -2754,6 +2775,10 @@ class AIImagePlugin(BasePlugin):
             return self._image_preflight_denied(kind, "白名单")
         if not self._feature_on("selfie_enabled" if selfie else "edit_enabled"):
             return self._image_preflight_denied(kind, "功能关闭")
+        try:
+            categories = dice_mod.allowed_categories(studio_random)
+        except ValueError as exc:
+            return self._denied(kind, str(exc))
         if selfie and people_mod.wants_own_portrait(turn_text):
             return self._image_preflight_denied(
                 kind, '原话要求本人独照，不是机器人自拍。请填 people=["me"]，selfie 留空。',
@@ -2887,7 +2912,7 @@ class AIImagePlugin(BasePlugin):
         if not retry_last and not per_item_studio:
             # 普通局部改图只依据原话点选素材，不把模型改写当成用户要求。
             studio_block, studio_trace, studio_images = self._studio_block(
-                studio_text, people_names, look,
+                studio_text, people_names, look, categories=categories, user_text=turn_text,
                 edit_original=base_pair is not None,
             )
         fixed.extend(people_pairs)
@@ -2981,6 +3006,8 @@ class AIImagePlugin(BasePlugin):
                     people_pairs=people_pairs,
                     people_sizes=people_sizes,
                     text=studio_text,
+                    categories=categories,
+                    user_text=turn_text,
                     look=look,
                     people_names=people_names,
                     edit_original=base_pair is not None,
@@ -3077,6 +3104,7 @@ class AIImagePlugin(BasePlugin):
         feedback: str = "",
         model: str = "",
         strict: bool | None = None,
+        studio_random: list[str] | None = None,
     ) -> str:
         """让内部调用走同一个已校验的入口，不额外注册自拍工具。"""
         return await self.edit_image(
@@ -3090,6 +3118,7 @@ class AIImagePlugin(BasePlugin):
             reference_roles=reference_roles,
             people=people,
             selfie=True,
+            studio_random=studio_random,
             count=count,
             prompts=prompts,
             brief=brief,
@@ -3122,6 +3151,7 @@ class AIImagePlugin(BasePlugin):
         model: str = "",
         strict: bool | None = None,
         frozen_model_plan: list[dict] | None = None,
+        categories: frozenset[str] | None = None,
     ) -> str:
         if not self._ready or not self._gallery or self._store is None:
             return self._denied("generate_image", "插件未就绪")
@@ -3179,7 +3209,12 @@ class AIImagePlugin(BasePlugin):
         wanted_cap = min(wanted, limit) if wanted > 1 else wanted
         roll_text = str(brief or "").strip() or str(prompt or "").strip()
         # 要逐张抽素材时，规划只安排画面差异，不替用户定穿搭。
-        avoid_looks = self._studio_batch_roll(roll_text)
+        user_text = kira_runtime.current_user_text(event) if categories is not None else ""
+        per_item_studio = self._studio_batch_roll(roll_text if categories is None else user_text)
+        avoid_looks = per_item_studio and (
+            categories is None or bool(categories & studio_mod.PICTURE_LEVEL)
+            or self._studio_roll_requested(user_text)
+        )
         if not prompts:
             idea = str(brief or "").strip()
             if idea:
@@ -3206,7 +3241,7 @@ class AIImagePlugin(BasePlugin):
             return self._denied("generate_image", "没有提示词")
         # 多张文生图逐张抽画面层素材：文生图没有参考图通路，只拼文字块，
         # 也不抽发型、衣服这些人物层素材（画面里没有人）。
-        per_item_studio = len(prompts) > 1 and avoid_looks
+        per_item_studio = len(prompts) > 1 and per_item_studio
         entries: list[dict[str, Any]] = []
         if per_item_studio:
             rebuilt: list[Any] = []
@@ -3215,7 +3250,7 @@ class AIImagePlugin(BasePlugin):
                 body = str(raw or "").strip()
                 told = f"{roll_text}\n{body}" if roll_text and body else (body or roll_text)
                 block, trace, _images = self._studio_block(
-                    told, [], None, roll_picture=True
+                    told, [], None, roll_picture=True, categories=categories, user_text=user_text
                 )
                 merged_prompt = f"{block}\n{body}" if block and body else (body or block)
                 entry: dict[str, Any] = {"prompt": merged_prompt}
@@ -3436,6 +3471,7 @@ class AIImagePlugin(BasePlugin):
         params={
             "type": "object",
             "properties": {
+                "studio_random": _studio_random_schema(),
                 "prompt": {"type": "string", "description": "画面描述，照用户原话"},
                 "retry_last": {"type": "boolean", "description": "重做上次视频，可加 feedback"},
                 "feedback": {"type": "string", "description": "修改意见"},
@@ -3477,6 +3513,7 @@ class AIImagePlugin(BasePlugin):
         strict: bool | None = None,
         images: list[str] | None = None,
         selfie: bool = False,
+        studio_random: list[str] | None = None,
     ) -> str:
         if not self._ready or not self._gallery or self._store is None:
             return self._denied("generate_video", "插件未就绪")
@@ -3486,6 +3523,10 @@ class AIImagePlugin(BasePlugin):
             return self._denied("generate_video", "白名单")
         if not self._feature_on("video_enabled", default=False):
             return self._denied("generate_video", "功能关闭")
+        try:
+            categories = dice_mod.allowed_categories(studio_random)
+        except ValueError as exc:
+            return self._denied("generate_video", str(exc))
         chain = self._video_chain()
         retry_of = ""
         frozen_model_plan: list[dict] | None = None
@@ -3728,10 +3769,11 @@ class AIImagePlugin(BasePlugin):
         video_prompt, preset_name = self._apply_preset(caller_prompt, preset, "video")
         studio_block, studio_trace, studio_images = "", [], []
         if not retry_last:
-            video_text = self._turn_text(event) or caller_prompt
+            user_text = self._turn_text(event)
+            video_text = user_text or caller_prompt
             video_cast = ["self"] if selfie or "自拍" in str(video_text or "") else []
             studio_block, studio_trace, studio_images = self._studio_block(
-                str(video_text or ""), video_cast, look
+                str(video_text or ""), video_cast, look, categories=categories, user_text=user_text
             )
         if studio_block:
             video_prompt = f"{studio_block}\n{video_prompt}" if video_prompt else studio_block
@@ -5067,6 +5109,8 @@ class AIImagePlugin(BasePlugin):
         look: Any,
         people_names: list[str],
         edit_original: bool,
+        categories: frozenset[str] | None = None,
+        user_text: str = "",
     ) -> list[dict[str, Any]]:
         """多张出图：每条子项各抽一次素材、各自规划参考图。
 
@@ -5080,7 +5124,8 @@ class AIImagePlugin(BasePlugin):
             body = str(raw or "").strip()
             told = f"{text}\n{body}" if text and body else (body or text)
             block, trace, images = self._studio_block(
-                told, people_names, look, edit_original=edit_original
+                told, people_names, look, edit_original=edit_original,
+                categories=categories, user_text=user_text,
             )
             merged_prompt = f"{block}\n{body}" if block and body else (body or block)
             entry: dict[str, Any] = {}
@@ -7452,7 +7497,8 @@ class AIImagePlugin(BasePlugin):
 
     def _studio_block(
         self, text: str, people: Any, look: Any, *, edit_original: bool = False,
-        roll_picture: bool = False,
+        roll_picture: bool = False, categories: frozenset[str] | None = None,
+        user_text: str = "",
     ) -> tuple[str, list[dict[str, Any]], list[tuple[Path, str]]]:
         """将用户点名的素材整理为两个短段落。
 
@@ -7485,9 +7531,10 @@ class AIImagePlugin(BasePlugin):
         # 只让场景、画风、物品、机位继续由原话点名，不再随机补人物描述。
         # 用户点名要抽时不受开关限制；画面里没有人物就只抽画面层素材，
         # 免得把发型、衣服塞进一个没有人的画面。roll_picture 只给多张文生图用。
-        requested = self._studio_roll_requested(body)
+        # Generated batch text must not override an explicit allowlist.
+        requested = self._studio_roll_requested(body if categories is None else user_text)
         allow = requested or (
-            self._studio_random_on() and (bool(cast) or roll_picture)
+            (categories is None or bool(categories)) and self._studio_random_on() and (bool(cast) or roll_picture)
         )
         if not edit_original and allow:
             # 明确要抽时不再按关键词避让「场景」「穿」这类分类词，
@@ -7495,7 +7542,8 @@ class AIImagePlugin(BasePlugin):
             merged = [
                 *merged,
                 *self._studio_roll(
-                    items, "" if requested else body, merged, picture_only=not cast
+                    items, "" if requested else body, merged, picture_only=not cast,
+                    categories=None if requested else categories,
                 ),
             ]
         if not merged:
@@ -7517,7 +7565,7 @@ class AIImagePlugin(BasePlugin):
 
     def _studio_roll(
         self, items: list[studio_mod.Fragment], text: str, merged: Any, *,
-        picture_only: bool = False,
+        picture_only: bool = False, categories: frozenset[str] | None = None,
     ) -> list[studio_mod.Mention]:
         """为本张图片重新抽取，可取任意类别中的一个或全部。
 
@@ -7526,6 +7574,8 @@ class AIImagePlugin(BasePlugin):
         不会让图片任务本身失败。
         """
         skip = {hit.item.category for hit in merged}
+        if categories is not None:
+            skip.update(set(studio_mod.CATEGORIES) - categories)
         if picture_only:
             # 画面里没有人物时，人物层素材抽了也无处落脚。
             skip |= set(studio_mod.PERSON_LEVEL)
