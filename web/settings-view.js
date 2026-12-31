@@ -159,7 +159,13 @@ export function createSettingsView(ctx) {
   }
 
   function renderSettings(root) {
-    for (const [sectionKey, definition] of Object.entries(state.sections)) {
+    const keys = Object.keys(state.sections);
+    if (keys.includes("upload") && keys.includes("section_queue")) {
+      keys.splice(keys.indexOf("upload"), 1);
+      keys.splice(keys.indexOf("section_queue"), 0, "upload");
+    }
+    for (const sectionKey of keys) {
+      const definition = state.sections[sectionKey];
       // 摄影棚的字段跟着摄影棚那一页走，设置页不再重复一遍。
       if (sectionKey === "section_studio") continue;
       const values = state.config[sectionKey] || {};

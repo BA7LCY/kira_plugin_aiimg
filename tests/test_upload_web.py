@@ -35,6 +35,17 @@ SCENARIO = r"""async () => {
     if(typeof value === 'boolean') control.checked = value; else control.value = value;
     view.onSettingsChange(control);
   }
+  const original = state.sections;
+  state.sections = Object.fromEntries(Object.entries(input.sections).map(([key, item]) =>
+    [key, {name:item.name, fields:{}}]));
+  ctx.render();
+  const expected = Object.keys(input.sections).filter(k => !['upload','section_studio'].includes(k));
+  expected.splice(expected.indexOf('section_queue'), 0, 'upload');
+  const titles = Array.from(root.querySelectorAll('h2'), node => node.textContent);
+  if (JSON.stringify(titles) !== JSON.stringify(expected.map(k => input.sections[k].name))) {
+    throw new Error('settings order: '+JSON.stringify(titles));
+  }
+  state.sections = original;
   ctx.render();
   if (!get('file_field') || get('bucket')) throw new Error('default fields');
   set('enabled',true);
