@@ -18,6 +18,7 @@ from collections.abc import Callable
 from .chains import FEATURES, parse_chain_item
 from .credential_guard import CredentialValueError, credential_text
 from . import model_presets as models_mod
+from . import upload_queue, upload_transport
 from .provider_registry import REQUIRED_FIELDS
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schema.json"
@@ -909,6 +910,10 @@ _MASK_ONLY_PROVIDER_FIELDS = ("model_presets",)
 def mask_providers(config: dict | None) -> dict[str, Any]:
     """生成独立公开副本；模型过滤先于凭据掩码，不改保存配置。"""
     result = copy.deepcopy(config or {})
+    if isinstance(result.get("upload"), dict):
+        upload_queue.public_config(result)
+    else:
+        result.pop("upload", None)
     providers = result.get("providers")
     if not isinstance(providers, list):
         return result
@@ -978,6 +983,15 @@ def restore_keys(incoming: dict | None, current: dict | None) -> dict[str, Any]:
     新填或修改的值按输入保留，交给后续校验。
     """
     result = copy.deepcopy(incoming or {})
+    if "upload" in result:
+        if not isinstance(result["upload"], dict):
+            raise ValueError("上传配置需为对象")
+        old = (current or {}).get("upload") or {}
+        if not isinstance(old, dict):
+            old = {}
+        masked = upload_queue.public_config({"upload": dict(old)})["upload"]
+        result["upload"] = {**masked, **result["upload"]}
+        result = upload_queue.merge_config(result, {"upload": old})
     stored = {
         str(provider.get("id") or ""): [
             str(key) for key in (provider["api_keys"].splitlines() if isinstance(provider.get("api_keys"), str) else provider.get("api_keys") or [])
@@ -1518,6 +1532,11 @@ def normalize(
             normalized[field] = _section_type_check(
                 field, item.get("name", field), item.get("type", "string"), value, item
             )
+        if key == "upload":
+            for field, item in fields.items():
+                if item.get("options") and normalized[field] not in item["options"]:
+                    raise ValueError(f"{item['name']} 选项无效")
+            upload_transport.validate(normalized)
         result[key] = normalized
 
     # 人物照片展示字段仍只用于布局，不写入配置或改变图库 revision。

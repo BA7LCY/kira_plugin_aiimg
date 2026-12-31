@@ -1,0 +1,80 @@
+"""Exercise the real settings components and PUT handler against a temporary config."""
+import json
+from pathlib import Path
+
+from test_plugin_lifecycle import (
+    _Ctx, _HostAwareManager, _config, _fastapi_stub, plugin_module,  # noqa: F401
+)
+from web_module_driver import run_native_web_scenario
+
+
+SCENARIO = r"""async () => {
+  const {createUiControls} = await import('./ui-controls.js');
+  const {createSettingsView} = await import('./settings-view.js');
+  const {createConfigurationState} = await import('./configuration-state.js');
+  const state = {view:'settings', config:input.config, original:structuredClone(input.config),
+    sections:{upload:input.sections.upload}, revision:input.revision, modelSelectionEpoch:0};
+  const ui = createUiControls({state,icon:()=>null});
+  const root = document.createElement('div');
+  document.body.append(root);
+  const requests = [];
+  const ctx = {state, ui:{...ui,$:()=>root,toast:()=>{}}, updateTopbar:()=>{},
+    render:()=>{root.replaceChildren(); view.renderSettings(root);},
+    api:async (url,opts)=>{
+      const payload = JSON.parse(opts.body);
+      requests.push(payload);
+      if (typeof input.live === 'function') return input.live(url,opts);
+      return {config:{...state.config,upload:{...payload.config.upload,secret_key:'••••••••'}},revision:'saved'};
+    }};
+  const view = createSettingsView(ctx);
+  const config = createConfigurationState(ctx);
+  const get = key => root.querySelector('[data-section-field="'+key+'"]');
+  function set(key, value) {
+    const control = get(key);
+    if (!control) throw new Error('missing '+key);
+    if(typeof value === 'boolean') control.checked = value; else control.value = value;
+    view.onSettingsChange(control);
+  }
+  ctx.render();
+  if (!get('file_field') || get('bucket')) throw new Error('default fields');
+  set('enabled',true);
+  set('format','post');
+  if(get('file_field')) throw new Error('raw post');
+  set('format','put');
+  if(get('file_field')) throw new Error('raw put');
+  set('format','multipart');
+  if(!get('file_field')) throw new Error('multipart');
+  set('backend','s3');
+  if(get('url') || !get('bucket')) throw new Error('s3 fields');
+  set('delivery','link'); set('bucket','test-bucket'); set('access_key','demoid');
+  set('secret_key','offline-test-value'); set('endpoint','https://s3.example.test');
+  set('public_url','https://images.example.test');
+  if(!config.dirty() || !await config.save()) throw new Error('save failed');
+  return {payload:requests[0],count:requests.length,masked:get('secret_key').value,
+          kind:get('secret_key').getAttribute('type'),dirty:config.dirty()};
+}"""
+
+
+async def test_upload_form_save_round_trip(plugin_module, tmp_path, monkeypatch):  # noqa: F811
+    _fastapi_stub(monkeypatch)
+    original = _config()
+    p = plugin_module.AIImagePlugin(_Ctx(tmp_path), original)
+    p._data_dir = tmp_path
+    manager = _HostAwareManager(original, plugin_module.PLUGIN_ID)
+    manager.get_plugin_config = lambda ident: manager.plugin_configs[ident]
+    p.ctx.plugin_mgr = manager
+    monkeypatch.setattr(plugin_module.kira_runtime, "_host_plugin_config_dir", lambda: tmp_path)
+    try:
+        info = await p.api_config(lite=True)
+        result = run_native_web_scenario(tmp_path, "(" + SCENARIO + ")()", **info)
+        assert result["count"] == 1 and not result["dirty"]
+        assert result["kind"] == "password" and result["masked"] == "••••••••"
+        saved = await p.api_save_config(result["payload"])
+        assert "offline-test-value" not in str(saved)
+        path = Path(tmp_path, plugin_module.PLUGIN_ID + ".json")
+        upload = json.loads(path.read_text(encoding="utf-8"))["upload"]
+        assert upload["backend"] == "s3" and upload["delivery"] == "link"
+        assert upload["secret_key"] == "offline-test-value"
+        assert (await p.api_config(lite=True))["config"]["upload"]["secret_key"] == "••••••••"
+    finally:
+        await p.terminate()

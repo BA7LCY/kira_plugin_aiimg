@@ -11,8 +11,22 @@ export function createSettingsView(ctx) {
     return el("div", { class: "field wide" }, row);
   }
 
+  const uploadChoices = {
+    backend: { http: "自定义 HTTP", s3: "S3 兼容存储" },
+    delivery: { image: "始终发送图片", link: "始终发送链接" },
+    format: { multipart: "POST 表单", post: "POST 原始文件", put: "PUT 原始文件" },
+  };
+
+  function showUploadField(field, values) {
+    if (["enabled", "backend", "delivery", "timeout", "concurrency", "retries"].includes(field)) return true;
+    const s3 = ["endpoint", "region", "bucket", "access_key", "secret_key", "public_url", "prefix"];
+    if (values.backend === "s3") return s3.includes(field);
+    return !s3.includes(field) && (field !== "file_field" || (values.format || "multipart") === "multipart");
+  }
+
   function sectionInput(sectionKey, field, item, value) {
-    const kind = item.type || "string";
+    const labels = sectionKey === "upload" ? uploadChoices[field] : null;
+    const kind = labels ? "select" : item.type || "string";
   
     if ((sectionKey === "section_features" || sectionKey === "section_prompts") &&
         (field === "draw_presets" || field === "edit_presets" || field === "video_presets")) {
@@ -61,7 +75,7 @@ export function createSettingsView(ctx) {
           ? [el("option", { value: current }, current)]
           : []),
         ...choices.map((option) =>
-          el("option", { value: option, selected: option === current ? true : false }, option)
+          el("option", { value: option, selected: option === current ? true : false }, labels?.[option] || option)
         )
       );
     } else if (kind === "integer" || kind === "float") {
@@ -103,7 +117,8 @@ export function createSettingsView(ctx) {
       control.addEventListener("input", () => fitTextarea(control));
     } else {
       control = el("input", {
-        type: "text",
+        type: kind === "sensitive" ? "password" : "text",
+        autocomplete: kind === "sensitive" ? "new-password" : "off",
         value: value ?? "",
         "data-section": sectionKey,
         "data-section-field": field,
@@ -182,6 +197,7 @@ export function createSettingsView(ctx) {
       const merged = new Set();
       for (const [field, item] of Object.entries(fields)) {
         if (merged.has(field)) continue;
+        if (sectionKey === "upload" && !showUploadField(field, values)) continue;
         if (item && item.type === "info") {
           const block = el("div", { class: "field wide" });
           if (item.name) block.append(el("label", {}, item.name));
@@ -222,7 +238,7 @@ export function createSettingsView(ctx) {
         const text = target.parentElement.querySelector(".switch-text");
         if (text) text.textContent = state.config[section][field] ? "已开启" : "已关闭";
       }
-      if (section === "section_compat") render();
+      if (section === "section_compat" || (section === "upload" && ["backend", "format"].includes(field))) render();
       else updateTopbar();
       if (section === "section_features") updateTopbar();
       return true;

@@ -58,7 +58,7 @@ from .core import settings as settings_mod
 from .core import model_presets as models_mod
 from .core import studio as studio_mod
 from .core import transfers as transfers_mod
-from .core import tool_exposure
+from .core import tool_exposure, upload_delivery
 from .core.chains import ChainItem
 from .core.debounce import Debouncer
 from .core.delivery import (
@@ -307,6 +307,8 @@ def _delivery_hint(facts: dict[str, Any]) -> str:
     delivery = str(facts.get("delivery") or "")
     failed = str(facts.get("failed_count") or "")
     tail = "不要调用任何工具，也不要在回复里用 <file> 或图片标签重发；只回一两句人设化的话。"
+    if facts.get("delivery_mode") == "link":
+        return upload_delivery.link_hint(facts) + tail
     if status in ("succeeded", "partial"):
         if delivery == "failed":
             return "图片或视频这次没有发出去，情况写在上面的投递信息里。" + tail
@@ -409,6 +411,7 @@ class AIImagePlugin(BasePlugin):
         self._export_tasks: set[asyncio.Task] = set()
         self._transfer_tasks: set[asyncio.Task] = set()
         self._api_io_tasks: set[asyncio.Task] = set()
+        self._uploads: upload_delivery.ImageUploads | None = None
         self._transfers: transfers_mod.TransferStore | None = None
         self._transfer_timer: asyncio.TimerHandle | None = None
         self._gallery_history_task: asyncio.Task[None] | None = None
@@ -488,6 +491,7 @@ class AIImagePlugin(BasePlugin):
         self._store = TaskStore(self._data_dir)
         self._temp_images = people_mod.TempImageRegistry(self._data_dir / "temporary-images")
         self._studio = studio_mod.StudioLibrary(self._data_dir)
+        self._uploads = upload_delivery.ImageUploads(self._data_dir, self._upload_config, logger)
         self._transfers = transfers_mod.TransferStore(self._data_dir)
         self._gallery = ImageStore(self._data_dir, {
             "gallery": self._cfg("section_gallery"),
@@ -688,6 +692,9 @@ class AIImagePlugin(BasePlugin):
             housekeeping.cancel()
         if self._queue is not None:
             await self._queue.stop()
+        if self._uploads is not None:
+            await self._uploads.close()
+            self._uploads = None
         if housekeeping is not None:
             await asyncio.gather(housekeeping, return_exceptions=True)
             self._housekeeping = None
@@ -1185,6 +1192,8 @@ class AIImagePlugin(BasePlugin):
         """Web 管理界面保存新配置后，重新加载连接与限额。"""
         await self._reload_registry()
         self._limiters.clear()
+        if self._uploads is not None:
+            self._uploads.refresh_limits()
         self._configure_stats()
         if self._queue is not None:
             section = self._cfg("section_queue") or {}
@@ -1575,6 +1584,9 @@ class AIImagePlugin(BasePlugin):
                     "messages": context.get("messages", []),
                     "images": context.get("descriptions", [])[:_ATTACHMENT_LIMIT],
                 })
+        extra.update(upload_delivery.snapshot(self._cfg("upload", default={})))
+        if extra.get("upload_route") and getattr(session, "internal_id", None):
+            extra["upload_session"] = session.internal_id
         extra.update(values)
         return extra
 
@@ -3943,6 +3955,7 @@ class AIImagePlugin(BasePlugin):
             chain=chain,
             size="",
             extra={
+                **self._task_extra(event),
                 "flow_action": action,
                 "flow_prompt": str(prompt or "").strip(),
                 "input_image": input_path,
@@ -4177,6 +4190,11 @@ class AIImagePlugin(BasePlugin):
         elements = self._media_elements(record)
         if not elements:
             return self._denied("find_image", "那条结果不在了")
+        if self._link_mode():
+            paths = [str(path) for path in json.loads(record.result).get("media", [])
+                     if path and not str(path).lower().endswith(upload_delivery.VIDEO)]
+            if paths:
+                return self._queue_history_links(event, paths, record)
         try:
             report = await self._send_media(event.sid, elements)
         except Exception as exc:
@@ -4217,6 +4235,72 @@ class AIImagePlugin(BasePlugin):
             )
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
+    def _upload_config(self):
+        cfg = self._cfg("upload", default={})
+        return cfg if isinstance(cfg, dict) else {}
+
+    def _link_mode(self):
+        cfg = self._cfg("upload", default={})
+        return isinstance(cfg, dict) and cfg.get("enabled") is True and cfg.get("delivery") == "link"
+
+    async def _send_link(self, sid, text):
+        return await self._safe_send(sid, MessageChain([Text(text)]))
+
+    async def _upload_session_current(self, sid, expected):
+        if not expected:
+            return True
+        try:
+            session = await self.ctx.session_mgr.get_session(sid)
+            return bool(session and session.internal_id == expected and session.sid == sid)
+        except Exception:
+            return False
+
+    def _queue_history_links(self, event, paths, record=None):
+        sid, uid = event.sid, self._user_id(event)
+        expected = getattr(getattr(event, "session", None), "internal_id", "")
+        owner = None
+        if record is None:
+            row = self._memory.find_by_path(paths[0], sid=sid, scoped=True) if self._memory else None
+            task_id = str((row or {}).get("task_id") or "")
+            owner = self._memory.upload_owner(row["ref"]) if row else None
+            record = self._store.get(task_id) if task_id else None
+            if record is None and task_id.rpartition("-")[2].isdigit():
+                record = self._store.get(task_id.rpartition("-")[0])
+        if record is not None:
+            owner = (record.user_id, record.extra.get("upload_session", "")) if record.sid == sid else None
+        if not sid or not uid or not owner or owner[0] != uid or (owner[1] and owner[1] != expected):
+            return self._denied("find_image", "不能确认原图归属或无权取回，未上传")
+        try:
+            saved = json.loads(record.result or "{}").get("media", []) if record else paths
+            if not isinstance(saved, list) or not all(path in saved for path in paths):
+                raise ValueError
+        except (TypeError, ValueError, AttributeError):
+            return self._denied("find_image", "原图记录不匹配，未上传")
+        uploads = self._uploads
+        route = upload_delivery.snapshot(self._cfg("upload"))["upload_route"]
+        if not uploads or not route.get("upload_target"):
+            return self._denied("find_image", "上传配置不可用，不发送原图")
+        key = (sid, uid, tuple(paths), route["upload_target"])
+
+        async def resend():
+            async def send(link):
+                if not await self._upload_session_current(sid, expected):
+                    return DeliveryResult(False, 0)
+                return await self._send_link(sid, link)
+
+            if not await self._upload_session_current(sid, expected):
+                return
+            report, facts = await uploads.process(paths, route, send)
+            if record is not None:
+                self._record_delivery(record, report)
+            if not report and await self._upload_session_current(sid, expected):
+                await self._send_link(sid, upload_delivery.failure_message(facts, report))
+
+        if key not in uploads.history and not uploads.spawn(resend(), key):
+            return self._denied("find_image", "上传队列已满，未发送原图")
+        return json.dumps({"status": "accepted", "count": len(paths),
+                           "next_step": "已受理，插件会单独投递链接；不要声称已发送，不要重发或重新生图。"}, ensure_ascii=False)
+
     async def _resend_by_ref(self, event: Any, ref: str) -> str:
         """按短引用标记重新发送一个已记录的文件。"""
         path = ""
@@ -4235,6 +4319,8 @@ class AIImagePlugin(BasePlugin):
             )
         target = Path(path)
         is_video = target.suffix.lower() in (".mp4", ".webm", ".mov")
+        if not is_video and self._link_mode():
+            return self._queue_history_links(event, [str(target)])
         element = Video(file=str(target)) if is_video else Image(image=str(target))
         report = await self._safe_send(getattr(event, "sid", ""), MessageChain([element]))
         unknown = bool(report.unknown)
@@ -4296,6 +4382,8 @@ class AIImagePlugin(BasePlugin):
         if not path.is_file():
             return json.dumps({"status": "missing"}, ensure_ascii=False, separators=(",", ":"))
         is_video = path.suffix.lower() in (".mp4", ".webm", ".mov")
+        if not is_video and self._link_mode():
+            return self._queue_history_links(event, [str(path)])
         element = Video(file=str(path)) if is_video else Image(image=str(path))
         report = await self._safe_send(getattr(event, "sid", ""), MessageChain([element]))
         unknown = bool(report.unknown)
@@ -4440,6 +4528,8 @@ class AIImagePlugin(BasePlugin):
                 kind=kind,
                 task_id=record.task_id,
                 prompt=prompt,
+                user_id=getattr(record, "user_id", ""),
+                session_key=(getattr(record, "extra", None) or {}).get("upload_session", ""),
             )
         except Exception as exc:
             logger.warning("[aiimg] 任务 %s 登记图片记忆失败：%s", record.task_id, exc)
@@ -6914,18 +7004,46 @@ class AIImagePlugin(BasePlugin):
         # 下方合成事件只交给模型；模型回复是另一条独立消息，
         # 因此模型空回复不会再吞掉
         # 图片。
+        route = (getattr(record, "extra", None) or {}).get("upload_route")
+        upload_facts = {}
+        images_only = route and media and facts["kind"] != "video" and record.kind != "generate_video"
+        link_only = images_only and route.get("delivery_mode") == "link"
         try:
-            report = await self._send_media(
-                record.sid,
-                elements,
-                video_url=str(payload.get("source_url") or payload.get("url") or ""),
-                task_id=record.task_id,
-            )
+            if link_only:
+                expected = record.extra.get("upload_session")
+
+                async def send_link(link):
+                    if not await self._upload_session_current(record.sid, expected):
+                        return DeliveryResult(False, 0)
+                    return await self._send_link(record.sid, link)
+
+                report, upload_facts = await self._uploads.process(media, route, send_link)
+                if not await self._upload_session_current(record.sid, expected):
+                    self._record_delivery(record, report)
+                    return
+            else:
+                if images_only:
+                    try:
+                        if not self._uploads.spawn(self._uploads.process(media, route)):
+                            logger.warning("[aiimg] 上传队列已满，保留本地原图")
+                    except Exception as exc:
+                        logger.warning("[aiimg] 上传未入队（%s）", type(exc).__name__)
+                report = await self._send_media(
+                    record.sid,
+                    elements,
+                    video_url=str(payload.get("source_url") or payload.get("url") or ""),
+                    task_id=record.task_id,
+                )
         except Exception as exc:
             # 媒体可能已经投出：任何异常都不能冒泡到队列的完成回调，
             # 否则队列会重试整个回调、再次发送同一批媒体造成重复。
             logger.warning("[aiimg] 任务 %s 媒体投递过程异常（%s），结果记为未知", record.task_id, type(exc).__name__)
             report = DeliveryResult(False, 0, error=type(exc).__name__, total=len(elements), unknown=True)
+            if link_only:
+                upload_facts = {
+                    "delivery_mode": "link", "count": str(len(media)), "uploaded_count": "0",
+                    "upload_failed": "0", "upload_unknown": str(len(media)),
+                }
         self._record_delivery(record, report)
         if report and not report.unknown:
             self._mark_ack_delivered(record.task_id)
@@ -6963,8 +7081,9 @@ class AIImagePlugin(BasePlugin):
             for key in ("count", "failed_count", "delivery"):
                 if facts.get(key):
                     notify_facts[key] = facts[key]
+            notify_facts.update(upload_facts)
             sent_count = int(getattr(report, "sent", 0) or 0)
-            if sent_count and not getattr(report, "unknown", False):
+            if sent_count and (upload_facts or not getattr(report, "unknown", False)):
                 notify_facts["sent_count"] = str(sent_count)
             published = await self._publish_notification(
                 record,
@@ -6978,6 +7097,11 @@ class AIImagePlugin(BasePlugin):
             # 否则会重新发送媒体。这里只记录，不再向外抛。
             logger.exception("[aiimg] 任务 %s 完成通知构造失败：%s", record.task_id, exc)
             published = False
+        if not published and upload_facts and not report:
+            try:
+                await self._send_link(record.sid, upload_delivery.failure_message(upload_facts, report))
+            except Exception as exc:
+                logger.warning("[aiimg] 链接投递提示未确认（%s）", type(exc).__name__)
         logger.info(
             "[aiimg] 任务 %s 完成通知%s",
             record.task_id,

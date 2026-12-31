@@ -115,6 +115,10 @@ class ImageMemory:
         self._db.execute("PRAGMA busy_timeout = 5000")
         with self._transaction() as db:
             db.execute(_SCHEMA)
+            db.execute("CREATE TABLE IF NOT EXISTS image_owners "
+                       "(ref TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_key TEXT NOT NULL)")
+            db.execute("CREATE TRIGGER IF NOT EXISTS remove_image_owner AFTER DELETE ON image_refs "
+                       "BEGIN DELETE FROM image_owners WHERE ref = OLD.ref; END")
             for statement in _INDEXES:
                 db.execute(statement)
         logger.info("[aiimg] 图片记忆：库已就绪，数据库 %s", self.db_path)
@@ -180,6 +184,8 @@ class ImageMemory:
         kind: str = "image",
         task_id: str = "",
         prompt: str = "",
+        user_id: str = "",
+        session_key: str = "",
     ) -> list[str]:
         """登记一批规范化后的非空路径，按有效路径顺序返回 ref 列表。
 
@@ -240,6 +246,11 @@ class ImageMemory:
                     )
                 )
                 created += 1
+            if user_id and kind != "video":
+                db.executemany(
+                    "INSERT OR REPLACE INTO image_owners(ref,user_id,session_key) VALUES (?,?,?)",
+                    ((ref, user_id, session_key) for ref in refs),
+                )
         logger.info(
             "[aiimg] 图片记忆：登记 %d 张，会话 sid=%s（新增 %d，复用 %d）",
             len(refs),
@@ -317,6 +328,13 @@ class ImageMemory:
             return path
 
     # -- 查询 ---------------------------------------------------------------
+
+    def upload_owner(self, ref: str) -> tuple[str, str] | None:
+        with self._lock:
+            row = self._require_db().execute(
+                "SELECT user_id,session_key FROM image_owners WHERE ref=?", (ref,)
+            ).fetchone()
+        return (row[0], row[1]) if row else None
 
     def find_by_path(
         self, path: str | Path, *, sid: str = "", scoped: bool = True

@@ -56,7 +56,7 @@ export function createConfigurationState(ctx) {
   }
 
   function sectionKeys() {
-    return Object.keys(state.sections || {}).filter((key) => key.startsWith("section_"));
+    return Object.keys(state.sections || {}).filter((key) => key === "upload" || key.startsWith("section_"));
   }
 
   function scopePayload(config, scope) {

@@ -5,6 +5,164 @@
     "hint": "推荐在 WebUI 修改配置：那里有服务商编辑、链路排序、任务和画廊。这个页面只保留基础开关，改完请回 WebUI 确认。",
     "level": "info"
   },
+  "upload": {
+    "type": "section",
+    "name": "自动上传与投递方式",
+    "collapsed": true,
+    "fields": {
+      "enabled": {
+        "type": "switch",
+        "name": "启用自动上传",
+        "default": false,
+        "note": "默认关闭，关闭后新任务恢复发图。开启会把新图原文件及内嵌参数交给外部服务，持有公开链接的人可查看。"
+      },
+      "backend": {
+        "type": "string",
+        "name": "上传接口",
+        "default": "http",
+        "note": "默认自定义 HTTP，也可选 S3 兼容存储。",
+        "options": [
+          "http",
+          "s3"
+        ]
+      },
+      "delivery": {
+        "type": "string",
+        "name": "聊天发送方式",
+        "default": "image",
+        "note": "默认始终发送图片，不等待上传；仅链接模式上传失败不发原图。",
+        "options": [
+          "image",
+          "link"
+        ]
+      },
+      "url": {
+        "type": "string",
+        "name": "上传地址",
+        "default": "",
+        "note": "填写完整 HTTPS 地址，原始文件可用 {filename} 代替文件名。请勿将凭据写入地址。"
+      },
+      "format": {
+        "type": "string",
+        "name": "上传格式",
+        "default": "multipart",
+        "note": "默认 POST 表单；原始文件可选 POST 或 PUT。",
+        "options": [
+          "multipart",
+          "post",
+          "put"
+        ]
+      },
+      "file_field": {
+        "type": "string",
+        "name": "文件字段名",
+        "default": "file",
+        "note": "表单默认 file，按图床文档填写。"
+      },
+      "auth_header": {
+        "type": "string",
+        "name": "鉴权请求头",
+        "default": "Authorization",
+        "note": "默认 Authorization；也可填 X-API-Key。"
+      },
+      "auth_value": {
+        "type": "sensitive",
+        "name": "鉴权内容",
+        "default": "",
+        "note": "填写完整请求头值，例如 Bearer 加空格和令牌。留空不发送。"
+      },
+      "headers": {
+        "type": "sensitive",
+        "name": "额外请求头",
+        "default": "",
+        "note": "可选，JSON 字符串键值对，例如 {\"Accept\":\"application/json\"}。"
+      },
+      "params": {
+        "type": "sensitive",
+        "name": "额外请求参数",
+        "default": "",
+        "note": "可选，表单或原始文件网址参数，例如 {\"album\":\"art\"}。请勿填写凭据。"
+      },
+      "result_path": {
+        "type": "string",
+        "name": "返回链接字段",
+        "default": "data.url",
+        "note": "默认 data.url，支持嵌套 JSON 和纯文本直链。"
+      },
+      "link_prefix": {
+        "type": "string",
+        "name": "链接前缀",
+        "default": "",
+        "note": "返回相对路径时填访问域名，例如 https://img.example.com。"
+      },
+      "endpoint": {
+        "type": "string",
+        "name": "S3 服务端点",
+        "default": "",
+        "note": "支持路径式寻址的 HTTPS 端点，不含桶名。"
+      },
+      "region": {
+        "type": "string",
+        "name": "区域",
+        "default": "auto",
+        "note": "R2 默认 auto，其他服务填写实际区域。"
+      },
+      "bucket": {
+        "type": "string",
+        "name": "存储桶",
+        "default": "",
+        "note": "填已有桶名，例如 my-images。"
+      },
+      "access_key": {
+        "type": "sensitive",
+        "name": "访问密钥 ID",
+        "default": "",
+        "note": "填写仅允许写入目标目录的访问密钥 ID。"
+      },
+      "secret_key": {
+        "type": "sensitive",
+        "name": "访问密钥",
+        "default": "",
+        "note": "填写对应的 Secret Access Key。"
+      },
+      "public_url": {
+        "type": "string",
+        "name": "公开访问域名",
+        "default": "",
+        "note": "例如 https://img.example.com，须能访问桶内原图，插件不会更改桶权限。"
+      },
+      "prefix": {
+        "type": "string",
+        "name": "存储路径前缀",
+        "default": "aiimg/",
+        "note": "默认 aiimg/，其后按日期和随机文件名存储。"
+      },
+      "timeout": {
+        "type": "integer",
+        "name": "上传超时",
+        "default": 60,
+        "note": "默认 60 秒，可填 1–300。超时结果不明时不自动重传。",
+        "minimum": 1,
+        "maximum": 300
+      },
+      "concurrency": {
+        "type": "integer",
+        "name": "上传并发",
+        "default": 2,
+        "note": "默认 2，可填 1–8。与生图槽独立。",
+        "minimum": 1,
+        "maximum": 8
+      },
+      "retries": {
+        "type": "integer",
+        "name": "最大重试次数",
+        "default": 2,
+        "note": "默认 2，可填 0–5。仅连接失败或明确限流时重试。",
+        "minimum": 0,
+        "maximum": 5
+      }
+    }
+  },
   "section_access": {
     "type": "section",
     "name": "访问控制",
