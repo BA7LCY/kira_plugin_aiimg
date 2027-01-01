@@ -58,7 +58,7 @@ from .core import settings as settings_mod
 from .core import model_presets as models_mod
 from .core import studio as studio_mod
 from .core import transfers as transfers_mod
-from .core import tool_exposure, upload_delivery
+from .core import tool_exposure, upload_delivery, upload_queue
 from .core.chains import ChainItem
 from .core.debounce import Debouncer
 from .core.delivery import (
@@ -491,11 +491,13 @@ class AIImagePlugin(BasePlugin):
         self._store = TaskStore(self._data_dir)
         self._temp_images = people_mod.TempImageRegistry(self._data_dir / "temporary-images")
         self._studio = studio_mod.StudioLibrary(self._data_dir)
-        self._uploads = upload_delivery.ImageUploads(self._data_dir, self._upload_config, logger)
         self._transfers = transfers_mod.TransferStore(self._data_dir)
         self._gallery = ImageStore(self._data_dir, {
             "gallery": self._cfg("section_gallery"),
         })
+        self._uploads = upload_delivery.ImageUploads(
+            self._data_dir, self._upload_config, logger, gallery_lookup=self._gallery.find_by_path,
+        )
         self._memory = ImageMemory(self._data_dir / "image_memory.sqlite3")
         logger.debug("[aiimg] 图片记忆：%s", self._memory.db_path.name)
         self._registry = ProviderRegistry(
@@ -4280,6 +4282,8 @@ class AIImagePlugin(BasePlugin):
         route = upload_delivery.snapshot(self._cfg("upload"))["upload_route"]
         if not uploads or not route.get("upload_target"):
             return self._denied("find_image", "上传配置不可用，不发送原图")
+        if record is not None:
+            task_id = record.task_id
         key = (sid, uid, tuple(paths), route["upload_target"])
 
         async def resend():
@@ -4290,7 +4294,7 @@ class AIImagePlugin(BasePlugin):
 
             if not await self._upload_session_current(sid, expected):
                 return
-            report, facts = await uploads.process(paths, route, send)
+            report, facts = await uploads.process(paths, route, send, sid=sid, task_id=task_id)
             if record is not None:
                 self._record_delivery(record, report)
             if not report and await self._upload_session_current(sid, expected):
@@ -7017,14 +7021,18 @@ class AIImagePlugin(BasePlugin):
                         return DeliveryResult(False, 0)
                     return await self._send_link(record.sid, link)
 
-                report, upload_facts = await self._uploads.process(media, route, send_link)
+                report, upload_facts = await self._uploads.process(
+                    media, route, send_link, sid=record.sid, task_id=record.task_id,
+                )
                 if not await self._upload_session_current(record.sid, expected):
                     self._record_delivery(record, report)
                     return
             else:
                 if images_only:
                     try:
-                        if not self._uploads.spawn(self._uploads.process(media, route)):
+                        if not self._uploads.spawn(self._uploads.process(
+                            media, route, sid=record.sid, task_id=record.task_id,
+                        )):
                             logger.warning("[aiimg] 上传队列已满，保留本地原图")
                     except Exception as exc:
                         logger.warning("[aiimg] 上传未入队（%s）", type(exc).__name__)
@@ -7934,6 +7942,7 @@ class AIImagePlugin(BasePlugin):
         except Exception:
             cfg = self.plugin_cfg or {}
         payload = self._config_panel(cfg)
+        upload_queue.editable_config(payload["config"], cfg)
         payload.update(notes=[], status={})
         if lite:
             # 页面先用此数据渲染，再请求实时数值。
@@ -8220,8 +8229,8 @@ class AIImagePlugin(BasePlugin):
             status = live._status_payload() if hasattr(live, "_status_payload") else self._status_payload()
             return {
                 "revision": settings_mod.revision(config_now),
-                "config": settings_mod.mask_providers(
-                    settings_mod.with_defaults(config_now)
+                "config": upload_queue.editable_config(
+                    settings_mod.mask_providers(settings_mod.with_defaults(config_now)), config_now,
                 ),
                 "status": status,
                 "notes": settings_mod.warnings(config_now),

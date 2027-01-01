@@ -69,7 +69,7 @@
         "type": "sensitive",
         "name": "鉴权内容",
         "default": "",
-        "note": "填写完整请求头值，例如 Bearer 加空格和令牌。留空不发送。"
+        "note": "填写完整请求头值，例如 Bearer 加空格和令牌。留空不发送。AIIMG 控制台会明文显示本项、额外请求头和额外请求参数，截图前请遮挡。"
       },
       "headers": {
         "type": "sensitive",
@@ -81,7 +81,7 @@
         "type": "sensitive",
         "name": "额外请求参数",
         "default": "",
-        "note": "可选，表单或原始文件网址参数，例如 {\"album\":\"art\"}。请勿填写凭据。"
+        "note": "默认留空。填 JSON 字符串键值对，如 {\"album\":\"art\"}，格式错误时启用后无法保存。仅 HTTP 表单支持 {\"prompt\":\"{{prompt}}\"}，会将每张图的画廊提示词发给上传服务，可能公开。原始 POST/PUT 参数放在网址中，不替换。请勿填写凭据。"
       },
       "result_path": {
         "type": "string",

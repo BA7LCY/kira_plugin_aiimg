@@ -237,9 +237,12 @@ async def test_saved_masked_reloaded_and_not_exported(plugin_module, tmp_path, m
     try:
         for patch in [{"upload": cfg}, {"upload": {"timeout": 75}}, {"section_features": {}}]:
             panel = await p.api_save_config({"revision": panel["revision"], "config": patch})
-            assert all(panel["config"]["upload"][k] == MASK for k in
-                       ("auth_value", "headers", "params", "access_key", "secret_key"))
-            assert "offline-only" not in json.dumps(panel)
+            for response in (panel, await p.api_config(lite=True), await p.api_config()):
+                upload = response["config"]["upload"]
+                assert all(upload[k] == cfg[k] for k in ("auth_value", "headers", "params"))
+                assert upload["access_key"] == upload["secret_key"] == MASK
+                assert "mock-password" not in str(response)
+            assert "offline-only" not in str(p._config_panel_cache)
         disk = json.loads((tmp_path / (plugin_module.PLUGIN_ID + ".json")).read_text(encoding="utf-8"))
         assert disk["upload"]["timeout"] == 75 and disk["upload"]["auth_value"] == "offline-only"
         assert settings.mask_providers(settings.normalize(disk))["upload"]["auth_value"] == MASK
@@ -248,6 +251,13 @@ async def test_saved_masked_reloaded_and_not_exported(plugin_module, tmp_path, m
         assert "upload" not in str(_assemble_task({"extra": extra}, {}, []))
         with pytest.raises(ValueError):
             settings.restore_keys({"upload": {"url": "https://different.example.test/"}}, disk)
+        changed = dict(panel["config"]["upload"], url="https://different.example.test/")
+        for field in ("auth_value", "headers", "params"):
+            with pytest.raises(ValueError, match="重新填写"):
+                settings.restore_keys({"upload": {**changed, "headers": "", "params": "",
+                                                 "auth_value": "", field: cfg[field]}}, disk)
+        changed.update(auth_value="", headers="", params="")
+        assert settings.restore_keys({"upload": changed}, disk)["upload"]["auth_value"] == ""
     finally:
         await p.terminate()
 
@@ -319,6 +329,74 @@ async def test_failed_link_send_and_reuse(plugin_module, tmp_path):  # noqa: F81
         p._uploads.queue.transport.assert_awaited_once()
         assert p._safe_send.await_count == 2 and p._store.get(record.task_id).delivery_state == "sent"
         p._send_media.assert_not_called()
+    finally:
+        await p.terminate()
+
+
+@pytest.mark.parametrize("mode", ["link", "image"])
+async def test_gallery_prompt_scoped_and_not_in_notifications(plugin_module, tmp_path, mode):  # noqa: F811
+    p = await start(plugin_module, tmp_path, mode)
+    try:
+        template = '{"prompt":"{{prompt}}","album":"art"}'
+        p.plugin_cfg["upload"]["params"] = template
+        record, _, event = create(p, plugin_module, kind="generate_selfie_batch")
+        expected = {}
+        paths = []
+        for number, text in [(2, '夜景 "蓝色"\n{{prompt}} 🌙' + '山' * 2100), (0, '日光\n第二行')]:
+            data = PNG_1PX + str(number).encode()
+            path = await p._gallery.save_image(
+                data, provider_id="demo", model="m", size="1x1", sid=event.sid,
+                task_id=f"{record.task_id}-{number}", kind="selfie", prompt=text,
+            )
+            paths.append(str(path))
+            expected[data] = text
+        record = finish(p, record, paths, partial_errors=["failed"])
+        await p._notify_task_finished(record)
+        await drain(p)
+        calls = p._uploads.queue.transport.await_args_list
+        assert len(calls) == 2
+        assert {c.args[2]: json.loads(c.args[0]["params"])["prompt"] for c in calls} == expected
+        assert p.plugin_cfg["upload"]["params"] == template
+        assert "夜景" not in str(p._publish_notification.await_args.args[3])
+        assert "夜景".encode() not in p._uploads.queue.path.read_bytes()
+        assert p._uploads._gallery_prompt(paths[0], "other", record.task_id) == ""
+        assert p._uploads._gallery_prompt(paths[0], event.sid, "other") == ""
+        if mode == "link":
+            ack = await p.find_image(event, task_id=record.task_id, resend=True)
+            assert json.loads(ack)["status"] == "accepted"
+            await drain(p)
+            assert len(calls) == 2 and p._safe_send.await_count == 4
+    finally:
+        await p.terminate()
+
+
+async def test_prompt_cache_and_config_isolation(plugin_module, tmp_path):  # noqa: F811
+    from core.upload_queue import destination
+
+    p = await start(plugin_module, tmp_path)
+    try:
+        cfg = p.plugin_cfg["upload"]
+        q = p._uploads.queue
+        old = destination(cfg)
+        cfg["params"] = '{"prompt":"{{prompt}}"}'
+        target = destination(cfg)
+        assert target != old
+        with pytest.raises(ValueError, match="配置已改变"):
+            q.schedule("id", old, lambda: PNG_1PX, prompt="不发送")
+        first = q.schedule("id", target, lambda: PNG_1PX, prompt="甲")
+        assert first is q.schedule("id", target, lambda: PNG_1PX, prompt="甲")
+        other = q.schedule("id", target, lambda: PNG_1PX, prompt="乙")
+        assert other is not first
+        await asyncio.gather(first, other)
+        await q.schedule("id", target, lambda: PNG_1PX, prompt="甲")
+        assert q.transport.await_count == 2
+        assert {json.loads(c.args[0]["params"])["prompt"] for c in q.transport.await_args_list} == {"甲", "乙"}
+        cfg["params"] = '{"album":"art"}'
+        assert destination(cfg) == old
+        for text in ["甲", "乙"]:
+            await q.schedule("id", old, lambda: PNG_1PX, prompt=text)
+        assert q.transport.await_count == 3
+        assert q.transport.await_args.args[0]["params"] == cfg["params"]
     finally:
         await p.terminate()
 

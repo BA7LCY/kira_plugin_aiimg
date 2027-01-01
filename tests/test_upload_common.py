@@ -68,8 +68,13 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 form = await req.post()
                 data = form["picture"].file.read()
                 self.assertEqual(form["album"], "art")
+                self.assertNotIn("prompt", form)
             else:
                 data = await req.read()
+                if req.path.startswith("/bucket/"):
+                    self.assertFalse(req.query)
+                else:
+                    self.assertEqual(req.query["prompt"], "{{prompt}}")
             received.append((req.method, req.path, req.headers["Authorization"], data))
             if req.path.startswith("/bucket/"):
                 return web.Response(status=200)
@@ -91,6 +96,8 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             cfg["url"] = base + "/upload/{filename}"
             for kind in ("multipart", "post", "put"):
                 cfg["format"] = kind
+                if kind != "multipart":
+                    cfg["params"] = '{"prompt":"{{prompt}}"}'
                 self.assertEqual(
                     await upload(cfg, "date/test.png", PNG, "image/png"), LINK
                 )

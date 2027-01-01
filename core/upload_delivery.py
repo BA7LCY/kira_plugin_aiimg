@@ -53,7 +53,8 @@ def original(root, filename):
 
 
 class ImageUploads:
-    def __init__(self, root, config, log):
+    def __init__(self, root, config, log, *, gallery_lookup=None):
+        self.gallery_lookup = gallery_lookup
         self.root, self.config, self.log = root, config, log
         self.queue = UploadQueue(root, config, log)
         self.tasks = set()
@@ -97,10 +98,25 @@ class ImageUploads:
         await asyncio.gather(*pending, return_exceptions=True)
         await self.queue.close()
 
-    async def _one(self, filename, target):
+    def _gallery_prompt(self, filename, sid, task_id):
+        if not self.gallery_lookup or not sid or not task_id:
+            return ""
+        row = self.gallery_lookup(filename, sid=sid)
+        if not row:
+            return ""
+        source = str(row.get("task_id") or "")
+        parent, _, index = source.rpartition("-")
+        if source != task_id and not (parent == task_id and index.isdigit()):
+            return ""
+        return str(row.get("prompt") or "").strip()
+
+    async def _one(self, filename, route, sid, task_id):
         try:
             identity, read, size = await asyncio.to_thread(original, self.root, filename)
-            future = self.queue.schedule(identity, target, read, size=size)
+            prompt = ""
+            if route.get("gallery_prompt"):
+                prompt = await asyncio.to_thread(self._gallery_prompt, filename, sid, task_id)
+            future = self.queue.schedule(identity, route.get("upload_target"), read, size=size, prompt=prompt)
             link = await asyncio.shield(future)
             return valid_url(link)
         except UnknownUpload:
@@ -109,9 +125,9 @@ class ImageUploads:
             self.log.warning("原图上传失败，类型=%s", type(exc).__name__)
             return ""
 
-    async def process(self, paths, route, send=None):
+    async def process(self, paths, route, send=None, *, sid="", task_id=""):
         target = route.get("upload_target")
-        links = await asyncio.gather(*(self._one(path, target) for path in paths))
+        links = await asyncio.gather(*(self._one(path, route, sid, task_id) for path in paths))
         if send is None:
             return
         sent = attempts = 0

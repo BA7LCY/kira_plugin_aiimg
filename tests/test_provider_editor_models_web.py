@@ -89,16 +89,27 @@ TAMS_TRIGGER_SCENARIO = r"""
     selectedProvider: () => provider, providerKeysField: () => el('div'), renameProvider: () => {},
     render: () => {}, updateTopbar: () => {}, providerComplete: () => true,
     ui: {el, iconNode: () => el('span'), toast: () => {}, $: () => null, readControl: () => ''}});
+  const closedRows = editor.renderModelRows(provider);
+  const closedTriggerCount = closedRows.querySelectorAll('input[data-model-field="lora_trigger_word"]').length;
+  editor.handleModelRowAction(closedRows.querySelector('[data-action="model-row-params"]'));
   const rows = editor.renderModelRows(provider);
+  const detail = rows.querySelector('.model-row-detail');
   const inputs = rows.querySelectorAll('input[data-model-field="lora_trigger_word"]');
+  const insideDetail = detail && detail.querySelectorAll('input[data-model-field="lora_trigger_word"]').length === inputs.length;
   inputs[0].value = '<qwen-style>';
   editor.onModelRowChange(inputs[0]);
-  return {labels: [...rows.querySelectorAll('label')].map(x => x.textContent), models: provider.models};
+  const nonTams = {id: 'other', template_key: 'openai_images', models: [{model: '333', name: 'Other'}]};
+  const nonTamsRows = editor.renderModelRows(nonTams);
+  return {closedTriggerCount, insideDetail,
+    nonTamsTriggerCount: nonTamsRows.querySelectorAll('input[data-model-field="lora_trigger_word"]').length,
+    models: provider.models};
 })()
 """;
 
-def test_tams_trigger_web_editor_is_row_scoped_and_editable(tmp_path):
+def test_tams_trigger_web_editor_is_row_scoped_and_inside_expanded_parameters(tmp_path):
     result = run_native_web_scenario(tmp_path, TAMS_TRIGGER_SCENARIO)
+    assert result["closedTriggerCount"] == 0
+    assert result["insideDetail"]
+    assert result["nonTamsTriggerCount"] == 0
     assert result["models"][0]["lora_trigger_word"] == "<qwen-style>"
     assert result["models"][1]["lora_trigger_word"] == "<k2>"
-    assert any("LoRA 触发词" in label for label in result["labels"])

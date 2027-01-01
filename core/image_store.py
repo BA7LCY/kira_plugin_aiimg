@@ -327,7 +327,7 @@ class ImageStore:
                     size,
                     sid,
                     task_id,
-                    str(prompt or "")[:2000],
+                    str(prompt or ""),
                     len(data),
                     digest,
                 ),
@@ -371,7 +371,7 @@ class ImageStore:
             "(id, path, kind, created_at, provider, model, size, sid, task_id, prompt, bytes) "
             "VALUES (?, ?, 'video', ?, ?, ?, ?, ?, ?, ?, ?)",
             (image_id, str(path), time.time(), provider_id, model, size, sid,
-             task_id, str(prompt or "")[:2000], path.stat().st_size),
+             task_id, str(prompt or ""), path.stat().st_size),
             **({"batch_link": (image_id, batch)} if batch else {}),
         )
         if on_registered is not None:

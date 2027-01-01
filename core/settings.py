@@ -641,6 +641,10 @@ def sections() -> dict[str, dict[str, Any]]:
             continue
         section = copy.deepcopy(value)
         fields = section.get("fields") or {}
+        if key == "upload":
+            for name in upload_queue.HTTP_EDITABLE:
+                if isinstance(fields.get(name), dict):
+                    fields[name]["type"] = "string"
         for name, field in fields.items():
             if not isinstance(field, dict) or field.get("hint") or not field.get("note"):
                 continue

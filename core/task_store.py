@@ -96,6 +96,10 @@ def new_owner_id() -> str:
 _TRUNCATE_WARNED = False
 
 
+def _prompt_text(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
 def _clean_text(value: Any) -> str:
     global _TRUNCATE_WARNED
     if value is None:
@@ -105,7 +109,7 @@ def _clean_text(value: Any) -> str:
         if not _TRUNCATE_WARNED:
             _TRUNCATE_WARNED = True
             logger.warning(
-                "[aiimg] 任务记录只保存前 8000 字；更长的提示词照常出图，但导出里看不到后半段"
+                "[aiimg] 任务的非提示词字段过长，仅保留前 8000 字"
             )
         return text[:8000]
     return text
@@ -365,7 +369,7 @@ class TaskStore:
             sid=_clean_text(sid),
             session_type=_clean_text(session_type),
             user_id=_clean_text(user_id),
-            prompt=_clean_text(prompt),
+            prompt=_prompt_text(prompt),
             provider=_clean_text(provider),
             chain=list(chain or []),
             size=_clean_text(size),
@@ -437,7 +441,7 @@ class TaskStore:
                 record.finished_at,
                 _json_dumps(record.chain),
                 _json_dumps(record.prompt_layers),
-                _clean_text(record.final_prompt),
+                _prompt_text(record.final_prompt),
                 record.size,
                 _json_dumps(record.extra),
                 _clean_text(record.owner),
@@ -939,7 +943,7 @@ class TaskStore:
             args.append(_json_dumps(list(prompt_layers)))
         if final_prompt:
             sets.append("final_prompt = ?")
-            args.append(_clean_text(final_prompt))
+            args.append(_prompt_text(final_prompt))
         if not sets:
             return False
         args.append(task_id)

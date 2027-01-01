@@ -11,10 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote_plus, urlsplit
 
-from .upload_transport import Retryable, UnknownUpload, UploadError, upload, valid_url, validate
+from .upload_transport import Retryable, UnknownUpload, UploadError, options, upload, valid_url, validate
 
 MASK = "••••••••"
-PRIVATE = ("auth_value", "access_key", "secret_key", "headers", "params")
+HTTP_EDITABLE = ("auth_value", "headers", "params")
+PRIVATE = (*HTTP_EDITABLE, "access_key", "secret_key")
 
 
 def public_config(config):
@@ -25,6 +26,17 @@ def public_config(config):
     return config
 
 
+def editable_config(masked, current):
+    """只在已鉴权的控制台响应副本中回填 HTTP 字段，不改通用掩码或面板缓存。"""
+    values = masked.get("upload")
+    source = (current or {}).get("upload")
+    if isinstance(values, dict) and isinstance(source, dict):
+        for key in HTTP_EDITABLE:
+            if isinstance(source.get(key), str):
+                values[key] = source[key]
+    return masked
+
+
 def merge_config(incoming, current):
     previous = current.get("upload", {})
     value = incoming.get("upload", previous)
@@ -32,7 +44,8 @@ def merge_config(incoming, current):
         raise ValueError("上传配置需为对象")
     values = dict(value)
     for key in PRIVATE:
-        if values.get(key) == MASK:
+        unchanged_http = key in HTTP_EDITABLE and values.get(key) and values[key] == previous.get(key)
+        if values.get(key) == MASK or unchanged_http:
             address = "endpoint" if key in ("access_key", "secret_key") else "url"
             if (
                 not isinstance(values.get(address, ""), str)
@@ -59,21 +72,32 @@ def safe_link(link, cfg):
     return link
 
 
+def prompt_fields(cfg):
+    if cfg.get("backend") != "http" or cfg.get("format") != "multipart":
+        return {}
+    return {k: v for k, v in options(cfg, "params").items() if "{{prompt}}" in v}
+
+
 def destination(cfg):
     keys = (
         ("endpoint", "bucket", "prefix", "public_url", "region")
         if cfg["backend"] == "s3"
         else ("url", "link_prefix")
     )
-    return hashlib.sha256(
-        json.dumps([cfg["backend"], *(cfg[k] for k in keys)]).encode()
-    ).hexdigest()
+    parts = [cfg["backend"], *(cfg[k] for k in keys)]
+    fields = prompt_fields(cfg)
+    if fields:
+        parts.append(sorted(fields.items()))
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
 def policy(cfg):
     if not cfg.get("enabled"):
         return {"delivery_mode": "image", "upload_target": ""}
-    return {"delivery_mode": cfg["delivery"], "upload_target": destination(cfg)}
+    route = {"delivery_mode": cfg["delivery"], "upload_target": destination(cfg)}
+    if prompt_fields(cfg):
+        route["gallery_prompt"] = True
+    return route
 
 
 class UploadQueue:
@@ -106,17 +130,24 @@ class UploadQueue:
                 (identity, target, state, url, time.time()),
             )
 
-    def schedule(self, identity, target, read, *, size=0):
-        key = (identity, target)
+    def schedule(self, identity, target, read, *, size=0, prompt=""):
         if self.closed or not target:
             raise UploadError("自动上传已关闭")
+        cfg = dict(self.config())
+        if not cfg.get("enabled") or destination(cfg) != target:
+            raise UploadError("上传配置已改变，未向其他服务发送原图")
+        fields = prompt_fields(cfg)
+        if fields:
+            params = options(cfg, "params")
+            for name, template in fields.items():
+                params[name] = template.replace("{{prompt}}", prompt)
+            cfg["params"] = json.dumps(params, ensure_ascii=False)
+            identity = hashlib.sha256(json.dumps([identity, prompt]).encode()).hexdigest()
+        key = (identity, target)
         if key in self.pending:
             return self.pending[key]
         if len(self.pending) >= self.capacity or self.buffered + size > 128 * 1024 * 1024:
             raise UploadError("上传队列已满，原图已保存在本地")
-        cfg = dict(self.config())
-        if not cfg.get("enabled") or destination(cfg) != target:
-            raise UploadError("上传配置已改变，未向其他服务发送原图")
         task = asyncio.create_task(self._run(identity, target, read, cfg))
         self.pending[key] = task
         self.buffered += size

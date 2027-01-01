@@ -181,7 +181,7 @@ export function createProviderEditor(ctx) {
     section.append(head);
     section.append(el("p", { class: "hint" },
       "每行一个模型：模型 ID 必填；别名只用来点名，留空就按模型 ID 点名。"
-      + (tams ? "TAMS 连接可以点行末「参数」单独写这一行的 JSON。" : "")));
+      + (tams ? "TAMS 连接可以点行末「参数」设置这一行的 JSON 和可选 LoRA 触发词。" : "")));
     const list = el("div", { class: "model-row-list" });
     if (!rows.length) {
       list.append(el("div", { class: "empty" }, "还没有模型。点上面的「获取模型名」从接口导入，或者点下面「添加模型」手填。"));
@@ -255,23 +255,6 @@ export function createProviderEditor(ctx) {
         if (Number.isInteger(from)) moveModelRow(provider, from, index);
       });
       block.append(rowNode);
-      if (tams) {
-        const triggerField = el("div", { class: "field model-row-trigger" });
-        triggerField.append(
-          el("label", {}, "LoRA 触发词（可留空）"),
-          el("input", {
-            type: "text",
-            value: row.lora_trigger_word || "",
-            placeholder: "如 <lora:xxx> 这类模型触发词",
-            spellcheck: "false",
-            "data-model-field": "lora_trigger_word",
-            "data-model-provider": provider.id,
-            "data-model-index": String(index),
-          }),
-          el("div", { class: "hint" }, "仅当这一行的有效 TAMS 参数启用了 LoRA 时，才会把完整触发词追加到提示词；不会写进 TAMS JSON。")
-        );
-        block.append(triggerField);
-      }
       const problems = rowProblems(provider, row);
       if (problems.length) block.append(el("div", { class: "hint model-row-problem" }, problems.join("；")));
       if (tams && paramsOpen.get(row)) {
@@ -286,6 +269,21 @@ export function createProviderEditor(ctx) {
         });
         params.value = row.params || "";
         detail.append(params);
+        const triggerField = el("div", { class: "field model-row-trigger" });
+        triggerField.append(
+          el("label", {}, "LoRA 触发词（可留空）"),
+          el("input", {
+            type: "text",
+            value: row.lora_trigger_word || "",
+            placeholder: "如 <lora:xxx> 这类模型触发词",
+            spellcheck: "false",
+            "data-model-field": "lora_trigger_word",
+            "data-model-provider": provider.id,
+            "data-model-index": String(index),
+          }),
+          el("div", { class: "hint" }, "仅当这一行的有效 TAMS 参数启用了 LoRA 时，才会把完整触发词追加到提示词；不会写进 TAMS JSON。")
+        );
+        detail.append(triggerField);
         detail.append(el("button", {
           class: "btn small ghost", type: "button", "data-action": "tams-fill-template",
           disabled: state.saving, title: "只补缺失参数；不覆盖、不保存、不生图",

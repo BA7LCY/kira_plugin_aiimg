@@ -48,13 +48,25 @@ SCENARIO = r"""async () => {
   state.sections = original;
   ctx.render();
   if (!get('file_field') || get('bucket')) throw new Error('default fields');
-  set('enabled',true);
+  if (!get('enabled').checked) set('enabled',true);
   set('format','post');
   if(get('file_field')) throw new Error('raw post');
   set('format','put');
   if(get('file_field')) throw new Error('raw put');
   set('format','multipart');
   if(!get('file_field')) throw new Error('multipart');
+  if (input.http) {
+    const before = {};
+    for (const [key, value] of Object.entries(input.http)) {
+      const control = get(key);
+      if (control.getAttribute('type') !== 'text') throw new Error('not plaintext: '+key);
+      before[key] = control.value;
+      set(key, value);
+    }
+    set('url', 'https://images.example.test/upload');
+    if (!config.dirty() || !await config.save()) throw new Error('HTTP save failed');
+    return {before, payload:requests[0], count:requests.length, dirty:config.dirty()};
+  }
   set('backend','s3');
   if(get('url') || !get('bucket')) throw new Error('s3 fields');
   set('delivery','link'); set('bucket','test-bucket'); set('access_key','demoid');
@@ -76,6 +88,22 @@ async def test_upload_form_save_round_trip(plugin_module, tmp_path, monkeypatch)
     p.ctx.plugin_mgr = manager
     monkeypatch.setattr(plugin_module.kira_runtime, "_host_plugin_config_dir", lambda: tmp_path)
     try:
+        blank = {"auth_value": "", "headers": "", "params": ""}
+        previous = blank
+        for step, fields in enumerate((
+            {"auth_value": "Demo first", "headers": '{"X-Demo":"first"}', "params": '{"prompt":"{{prompt}}"}'},
+            {"auth_value": "Demo second", "headers": '{"X-Demo":"second"}', "params": '{"album":"art"}'},
+            blank,
+        )):
+            page = tmp_path / f"http-{step}"
+            page.mkdir()
+            info = await p.api_config(lite=True)
+            result = run_native_web_scenario(page, "(" + SCENARIO + ")()", http=fields, **info)
+            assert result["before"] == previous and result["count"] == 1 and not result["dirty"]
+            saved = await p.api_save_config(result["payload"])
+            for response in (saved, await p.api_config(lite=True)):
+                assert {k: response["config"]["upload"][k] for k in fields} == fields
+            previous = fields
         info = await p.api_config(lite=True)
         result = run_native_web_scenario(tmp_path, "(" + SCENARIO + ")()", **info)
         assert result["count"] == 1 and not result["dirty"]

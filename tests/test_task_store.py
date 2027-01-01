@@ -3,9 +3,11 @@
 import json
 import logging
 import time
+import zipfile
 
 import pytest
 
+from core.export import export_records
 from core.task_store import INTERRUPTED_REASON, TaskRecord, TaskStore
 
 
@@ -24,6 +26,36 @@ def test_create_and_get(tmp_path):
     assert fetched.user_id == "u1"
     assert fetched.prompt == "猫"
     store.close()
+
+
+def test_long_prompts_survive_create_audit_reopen_and_export(tmp_path):
+    original = "山" * 9100 + "独特的尾标"
+    final = original + "\n最终提示词🌙"
+    store = _store(tmp_path)
+    try:
+        record = store.create(kind="generate_image", prompt=original, sid="s" * 8100)
+        assert record.prompt == original
+        assert record.sid == "s" * 8000
+        record.final_prompt = original + "第一版"
+        store.upsert(record)
+        assert store.get(record.task_id).final_prompt == record.final_prompt
+        assert store.set_audit(record.task_id, final_prompt=final)
+        store.set_result(record.task_id, "{}")
+    finally:
+        store.close()
+
+    store = _store(tmp_path)
+    try:
+        saved = store.get(record.task_id)
+        assert saved.prompt == original and saved.final_prompt == final
+        archive = export_records(
+            tmp_path, tmp_path / "tasks.zip", task_records=[saved.to_dict()], include_images=False,
+        )
+        with zipfile.ZipFile(archive) as zf:
+            row, = json.loads(zf.read("tasks.json"))
+        assert row["prompt"] == original and row["final_prompt"] == final
+    finally:
+        store.close()
 
 
 def test_lifecycle_steps_are_logged_without_prompt_text(tmp_path, caplog):

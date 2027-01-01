@@ -37,6 +37,29 @@ def test_save_and_get(tmp_path):
     _close(store)
 
 
+def test_gallery_preserves_long_image_and_video_prompts_after_reopen(tmp_path):
+    prompt = '开头🌙\n' + '山' * 33000 + '\n结尾'
+    store = ImageStore(tmp_path, {})
+    try:
+        image = _save(store, prompt=prompt)
+        video = store.gallery_dir / 'long.mp4'
+        video.write_bytes(b'already validated video')
+        asyncio.run(store.register_video(
+            video, provider_id='p1', model='m', size='720p', sid='s1', task_id='v1',
+            prompt=prompt + '视频',
+        ))
+    finally:
+        _close(store)
+    store = ImageStore(tmp_path, {})
+    try:
+        assert store.get(_id(image))['prompt'] == prompt
+        assert store.find_by_path(image, sid='s1')['prompt'] == prompt
+        rows = {row['kind']: row for row in store.list_gallery()}
+        assert store.get(rows['video']['id'])['prompt'] == prompt + '视频'
+    finally:
+        _close(store)
+
+
 def test_saving_an_image_runs_retention_cleanup(tmp_path):
     store = ImageStore(tmp_path, {"gallery": {"max_count": 1}})
     first = _save(store, task_id="t1")
