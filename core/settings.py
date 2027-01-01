@@ -1208,7 +1208,11 @@ def model_row_meta() -> dict[str, Any]:
         "max_models_per_provider": models_mod.MAX_MODELS_PER_PROVIDER,
         "template_features": models_mod.template_features(),
         "row_keys": ["model", "name", "params"],
-        "row_params_hint": "只有 TAMS 连接可以给单个模型写参数；写了就覆盖连接上的同名设置，没写的沿用连接。",
+        "row_keys_by_template": {
+            template: ["model", "name", "params"] + (["lora_trigger_word"] if template == "tensorart_tams" else [])
+            for template in models_mod.PARAMETERS_BY_TEMPLATE
+        },
+        "row_params_hint": "只有 TAMS 连接可以给单个模型写参数；写了就覆盖连接上的同名设置，没写的沿用连接。LoRA 触发词单独按 TAMS 模型行保存，只在该行有效图片参数包含 LoRA 时追加。",
     }
 
 

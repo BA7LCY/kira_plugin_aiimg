@@ -20,7 +20,7 @@ import pytest
 from core.output_spec import OutputIntent
 from core.providers import tensorart_tams as tams_module
 from core.providers.base import FormatMismatchError, ProviderSettings, StopProviderChain
-from core.providers.tensorart_tams import TensorArtTAMSBackend
+from core.providers.tensorart_tams import TensorArtTAMSBackend, _prompt_with_lora_trigger
 
 
 IMAGE_MODEL = "664602165660323756"
@@ -320,6 +320,85 @@ def test_image_payload_uses_formal_lora_list_and_preserves_config(backend_factor
     assert config == original and backend.tams == before
     assert isinstance(body["requestId"], str) and body["requestId"]
     assert backend.build_image_payload("next")["requestId"] != body["requestId"]
+
+
+@pytest.mark.parametrize("trigger,prompt,has_lora,expected", [
+    ("<qwen-style>", "draw a cat", True, "draw a cat <qwen-style>"),
+    ("<qwen-style>", "draw a cat <qwen-style>", True, "draw a cat <qwen-style>"),
+    ("", "draw a cat", True, "draw a cat"),
+    ("<k2-style>", "draw a cat", False, "draw a cat"),
+])
+def test_lora_trigger_appends_only_for_effective_lora_without_duplicate(trigger, prompt, has_lora, expected):
+    tams = {"image": {"lora": {"items": [{"loraModel": LORA_MODEL, "weight": 0.8}]}}} if has_lora else {"image": {"lora": {"items": []}}}
+    assert _prompt_with_lora_trigger(prompt, trigger, tams) == expected
+
+
+@pytest.mark.asyncio
+async def test_model_row_trigger_reaches_actual_tams_image_request(monkeypatch, backend_factory, png_bytes):
+    backend = backend_factory()
+    calls, _, _ = _install_jobs(monkeypatch, backend, png_bytes)
+    model_options = {
+        "preset_id": "row-qwen", "name": "Qwen image", "template_key": "tensorart_tams",
+        "model": IMAGE_MODEL, "default_size": "",
+        "features": ["generate_image", "edit_image", "generate_selfie", "generate_image_batch"],
+        "video_modes": ["text", "image", "keyframe", "reference"],
+        "parameters": {"tams": {"image": {"sdModel": IMAGE_MODEL, "lora": {
+            "items": [{"loraModel": LORA_MODEL, "weight": 0.8}],
+        }}}},
+        "lora_trigger_word": "<qwen-style>",
+    }
+    await backend.generate("draw a cat", model_options=model_options)
+    payload = next(call[3] for call in calls if call[0] == "POST" and call[1] == "/jobs")
+    diffusion = payload["stages"][1]["diffusion"]
+    assert diffusion["prompts"] == [{"text": "draw a cat <qwen-style>"}]
+    assert diffusion["lora"]["items"][0]["loraModel"] == LORA_MODEL
+
+
+@pytest.mark.asyncio
+async def test_tams_fallback_rows_do_not_leak_lora_trigger_words(monkeypatch, backend_factory, png_bytes):
+    backend = backend_factory()
+    calls, _, _ = _install_jobs(monkeypatch, backend, png_bytes)
+    common = {
+        "template_key": "tensorart_tams", "default_size": "",
+        "features": ["generate_image"], "video_modes": ["text", "image", "keyframe", "reference"],
+    }
+    qwen = {
+        **common, "preset_id": "row-qwen", "name": "Qwen", "model": IMAGE_MODEL,
+        "parameters": {"tams": {"image": {"sdModel": IMAGE_MODEL, "lora": {
+            "items": [{"loraModel": LORA_MODEL, "weight": 0.8}],
+        }}}},
+        "lora_trigger_word": "<qwen-style>",
+    }
+    moss = {
+        **common, "preset_id": "row-moss", "name": "MOSS", "model": "777777777777777777",
+        "parameters": {"tams": {"image": {"sdModel": "777777777777777777", "lora": {"items": []}}}},
+        "lora_trigger_word": "<moss-style>",
+    }
+    await backend.generate("draw a cat", model_options=qwen)
+    await backend.generate("draw a cat", model_options=moss)
+    payloads = [call[3] for call in calls if call[0] == "POST" and call[1] == "/jobs"]
+    assert [body["stages"][1]["diffusion"]["prompts"] for body in payloads] == [
+        [{"text": "draw a cat <qwen-style>"}], [{"text": "draw a cat"}],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_model_row_trigger_is_not_added_to_actual_tams_video_request(monkeypatch, backend_factory, png_bytes):
+    backend = backend_factory()
+    calls, _, transfer = _install_jobs(monkeypatch, backend, png_bytes, kind="video")
+    model_options = {
+        "preset_id": "row-video", "name": "Video", "template_key": "tensorart_tams",
+        "model": VIDEO_MODEL, "default_size": "", "features": ["generate_video"],
+        "video_modes": ["text"],
+        "parameters": {"tams": {"image": {"lora": {"items": [
+            {"loraModel": LORA_MODEL, "weight": 0.8},
+        ]}}, "video": {"sdModel": VIDEO_MODEL, "width": 480, "height": 832, "fps": 16, "totalFrames": 49}}},
+        "lora_trigger_word": "<must-not-appear>",
+    }
+    await backend.generate_video("make a video", model_options=model_options)
+    payload = next(call[3] for call in calls if call[0] == "POST" and call[1] == "/jobs")
+    prompts = payload["stages"][1]["video_diffusion"]["prompts"]
+    assert prompts == [{"text": "make a video"}]
 
 
 def test_image_defaults_include_the_parameters_required_by_tams_v1(backend_factory):

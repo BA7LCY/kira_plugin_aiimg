@@ -116,7 +116,11 @@ def _assert_accepted(plugin, answer, providers, *, resource=True):
         snapshot = row["model_options"]
         settings = plugin._registry.get_settings(row["provider"])
         modes = TAMS_VIDEO_MODES if settings.template_key == "tensorart_tams" else TEXT_ONLY_VIDEO_MODES
-        assert set(snapshot) == SNAPSHOT_KEYS, snapshot
+        expected_keys = SNAPSHOT_KEYS
+        if settings.template_key == "tensorart_tams":
+            expected_keys = SNAPSHOT_KEYS | {"lora_trigger_word"}
+            assert snapshot["lora_trigger_word"] == ""
+        assert set(snapshot) == expected_keys, snapshot
         # preset_id 是行 ID，model 是行的模型 ID；两者绑在一起，重放时才不会被换目标。
         assert snapshot["preset_id"] == _row_id(row["provider"], row["model"])
         assert snapshot["name"] == GROUP_NAME

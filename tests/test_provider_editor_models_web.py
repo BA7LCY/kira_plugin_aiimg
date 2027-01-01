@@ -69,3 +69,36 @@ def test_models_discovery_web_failed_read_keeps_unsaved_draft(tmp_path):
     assert result["unchangedAfterRead"] and result["models"] == []
     assert result["renders"] == 0
     assert "先填好API Key" in result["status"]
+
+
+TAMS_TRIGGER_SCENARIO = r"""
+(async () => {
+  const { createProviderEditor } = await import('./provider-editor.js');
+  const provider = {id: 'tams', template_key: 'tensorart_tams', models: [
+    {model: '111', name: 'Qwen', lora_trigger_word: ''},
+    {model: '222', name: 'K2', lora_trigger_word: '<k2>'},
+  ]};
+  const state = {saving: false, selected: 'tams', config: {providers: [provider], chains: {}},
+    fields: {}, templates: [], modelRowMeta: {max_models_per_provider: 100}};
+  const el = (tag, attrs = {}, ...children) => {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) if (value != null) node.setAttribute(key, value);
+    node.append(...children); return node;
+  };
+  const editor = createProviderEditor({state, api: async () => ({}), providerRequiredFields: () => [],
+    selectedProvider: () => provider, providerKeysField: () => el('div'), renameProvider: () => {},
+    render: () => {}, updateTopbar: () => {}, providerComplete: () => true,
+    ui: {el, iconNode: () => el('span'), toast: () => {}, $: () => null, readControl: () => ''}});
+  const rows = editor.renderModelRows(provider);
+  const inputs = rows.querySelectorAll('input[data-model-field="lora_trigger_word"]');
+  inputs[0].value = '<qwen-style>';
+  editor.onModelRowChange(inputs[0]);
+  return {labels: [...rows.querySelectorAll('label')].map(x => x.textContent), models: provider.models};
+})()
+""";
+
+def test_tams_trigger_web_editor_is_row_scoped_and_editable(tmp_path):
+    result = run_native_web_scenario(tmp_path, TAMS_TRIGGER_SCENARIO)
+    assert result["models"][0]["lora_trigger_word"] == "<qwen-style>"
+    assert result["models"][1]["lora_trigger_word"] == "<k2>"
+    assert any("LoRA 触发词" in label for label in result["labels"])

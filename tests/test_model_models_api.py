@@ -179,6 +179,8 @@ def _assert_public_model_metadata(payload, config):
     public = {key: payload[key] for key in ("model_row_meta", "model_catalog")}
     assert public["model_row_meta"] == S.model_row_meta()
     assert public["model_row_meta"]["row_keys"] == ["model", "name", "params"]
+    assert public["model_row_meta"]["row_keys_by_template"]["tensorart_tams"] == ["model", "name", "params", "lora_trigger_word"]
+    assert public["model_row_meta"]["row_keys_by_template"]["openai_images"] == ["model", "name", "params"]
     assert "root_ref" not in public["model_row_meta"]
     catalog = public["model_catalog"]
     assert set(catalog) == {"targets", "groups", "errors"}
@@ -361,7 +363,7 @@ def test_config_get_exposes_credential_free_model_metadata(monkeypatch, plugin_m
     assert "model_legacy_issues" not in result
     lane = result["config"]["providers"][-1]
     # 页面只看得到公开的模型行，不再有默认预设指针。
-    assert lane["models"] == [{"model": _VIDEO_MODEL, "name": "Named video"}]
+    assert lane["models"] == [{"model": _VIDEO_MODEL, "name": "Named video", "lora_trigger_word": ""}]
     assert "default_video_preset" not in lane
     assert "model_presets" not in lane
     assert manager.saved == []
@@ -374,6 +376,7 @@ def test_successful_config_put_renames_preset_without_rebinding_pointer_or_crede
     current = asyncio.run(plugin.api_config(lite=True))
     owners = deepcopy(current["config"]["providers"])
     owners[-1]["models"][0]["name"] = "Renamed video"
+    owners[-1]["models"][0]["lora_trigger_word"] = "<qwen-style>"
     result = asyncio.run(plugin.api_save_config({"revision": current["revision"], "config": {"providers": owners}}))
     public = _assert_public_model_metadata(result, before)
     _assert_no_credentials(result["config"], before)
@@ -381,6 +384,8 @@ def test_successful_config_put_renames_preset_without_rebinding_pointer_or_crede
     assert (target["id"], target["name"]) == (_video_row_id(), "Renamed video")
     expected = deepcopy(before)
     expected["providers"][-1]["models"][0]["name"] = "Renamed video"
+    expected["providers"][-1]["models"][0]["lora_trigger_word"] = "<qwen-style>"
+    assert result["config"]["providers"][-1]["models"][0]["lora_trigger_word"] == "<qwen-style>"
     assert manager.config["providers"] == expected["providers"]
     assert manager.config["chains"] == before["chains"]
     assert result["revision"] == S.revision(manager.config)

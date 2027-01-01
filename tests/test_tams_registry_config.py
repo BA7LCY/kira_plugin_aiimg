@@ -94,7 +94,18 @@ def test_tams_json_roundtrip_preserves_opaque_nested_values():
     assert masked["providers"][0]["api_keys"] != provider["api_keys"]
     assert masked["providers"][0]["tams"] == opaque
     restored = S.restore_keys(masked, current)
-    assert restored == current
+    expected = {
+        "providers": [
+            {
+                **provider,
+                "models": [
+                    {**row, "lora_trigger_word": ""}
+                    for row in provider["models"]
+                ],
+            }
+        ]
+    }
+    assert restored == expected
     assert S.normalize(S.with_defaults(restored))["providers"][0]["tams"] == opaque
 
 

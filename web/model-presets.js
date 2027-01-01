@@ -44,11 +44,14 @@ export function rowProblems(provider, row) {
   const model = String(row?.model ?? "").trim();
   const name = String(row?.name ?? "").trim();
   const paramsText = String(row?.params ?? "").trim();
+  const loraTrigger = row?.lora_trigger_word ?? "";
   // 完全空着的行先不报错（保存时会自动忽略）；填了别名或参数却没填模型才提示。
   if (!model) {
-    if (name || paramsText) problems.push("模型 ID 必填");
+    if (name || paramsText || String(loraTrigger).trim()) problems.push("模型 ID 必填");
   } else if (Array.from(model).length > 256) problems.push("模型 ID 最多 256 字");
   if (Array.from(name).length > 80 || /[\x00-\x1f]/.test(name)) problems.push("别名不能含控制字符或超过 80 字");
+  if (loraTrigger !== "" && provider?.template_key !== "tensorart_tams") problems.push("LoRA 触发词只适用于 TAMS 模型行");
+  if (typeof loraTrigger !== "string" || Array.from(loraTrigger).length > 500 || /[\x00-\x1f]/.test(loraTrigger)) problems.push("LoRA 触发词最多 500 字且不能含控制字符");
   const rows = providerModels(provider);
   if (model && rows.filter((item) => String(item.model ?? "").trim() === model).length > 1) {
     problems.push("模型 ID 在这个连接里重复");

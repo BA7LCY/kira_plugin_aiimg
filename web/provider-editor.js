@@ -255,6 +255,23 @@ export function createProviderEditor(ctx) {
         if (Number.isInteger(from)) moveModelRow(provider, from, index);
       });
       block.append(rowNode);
+      if (tams) {
+        const triggerField = el("div", { class: "field model-row-trigger" });
+        triggerField.append(
+          el("label", {}, "LoRA 触发词（可留空）"),
+          el("input", {
+            type: "text",
+            value: row.lora_trigger_word || "",
+            placeholder: "如 <lora:xxx> 这类模型触发词",
+            spellcheck: "false",
+            "data-model-field": "lora_trigger_word",
+            "data-model-provider": provider.id,
+            "data-model-index": String(index),
+          }),
+          el("div", { class: "hint" }, "仅当这一行的有效 TAMS 参数启用了 LoRA 时，才会把完整触发词追加到提示词；不会写进 TAMS JSON。")
+        );
+        block.append(triggerField);
+      }
       const problems = rowProblems(provider, row);
       if (problems.length) block.append(el("div", { class: "hint model-row-problem" }, problems.join("；")));
       if (tams && paramsOpen.get(row)) {
@@ -568,6 +585,11 @@ export function createProviderEditor(ctx) {
     }
     if (field === "name") {
       row.name = target.value.trim();
+      updateTopbar();
+      return;
+    }
+    if (field === "lora_trigger_word") {
+      row.lora_trigger_word = target.value;
       updateTopbar();
       return;
     }

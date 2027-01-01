@@ -298,8 +298,8 @@ def _strip_jsonc(text: str) -> str:
 
 MAX_MODELS_PER_PROVIDER = MAX_PRESETS_PER_PROVIDER
 
-_ROW_KEYS = frozenset({"model", "name", "params"})
-# 运行时内部行多出来的字段；保存回配置后再次读入时必须能还原成上面三键。
+_ROW_KEYS = frozenset({"model", "name", "params", "lora_trigger_word"})
+# 运行时内部行多出来的字段；保存回配置后再次读入时必须能还原成公开行字段。
 _INTERNAL_ROW_KEYS = frozenset({
     "id", "enabled", "template_key", "default_size", "features", "video_modes", "parameters",
 })
@@ -321,6 +321,8 @@ def _row_source(row: dict) -> dict:
         source["params"] = params
     elif isinstance(params, dict) and params:
         source["params"] = params
+    if "lora_trigger_word" in row:
+        source["lora_trigger_word"] = row.get("lora_trigger_word")
     return source
 
 
@@ -333,6 +335,8 @@ def public_row(row: dict) -> dict:
     params = source.get("params")
     if isinstance(params, str) and params.strip():
         result["params"] = params
+    if row.get("template_key") == "tensorart_tams":
+        result["lora_trigger_word"] = str(source.get("lora_trigger_word") or "")
     return result
 
 
@@ -417,7 +421,7 @@ def normalize_models(
         model = _model_text(source.get("model"))
         if not model:
             # 只填了别名或参数、模型 ID 还空着的行也当作没填完，保存时忽略。
-            if not str(source.get("name") or "").strip() and not str(source.get("params") or "").strip():
+            if not str(source.get("name") or "").strip() and not str(source.get("params") or "").strip() and not str(source.get("lora_trigger_word") or "").strip():
                 continue
             raise ValueError("模型 ID 不能为空、最多256字，且不能含控制字符")
         if len(model) > 256 or any(ord(c) < 32 for c in model):
@@ -446,6 +450,19 @@ def normalize_models(
         seen_ids.add(row_id)
         raw_params = source.get("params")
         parameters = _row_parameters(provider, raw_params, check=check)
+        raw_trigger = source.get("lora_trigger_word", "")
+        if raw_trigger is None:
+            raw_trigger = ""
+        if not isinstance(raw_trigger, str):
+            raise ValueError("LoRA 触发词必须是文字")
+        lora_trigger_word = raw_trigger.strip()
+        check(lora_trigger_word)
+        if len(lora_trigger_word) > 500 or any(ord(char) < 32 for char in lora_trigger_word):
+            raise ValueError("LoRA 触发词最多 500 字，且不能含控制字符")
+        if template != "tensorart_tams" and lora_trigger_word:
+            raise ValueError("LoRA 触发词只适用于 TAMS 模型行")
+        if template != "tensorart_tams":
+            lora_trigger_word = ""
         params_text = (
             raw_params if isinstance(raw_params, str)
             else json.dumps(raw_params, ensure_ascii=False) if isinstance(raw_params, dict) and raw_params else ""
@@ -455,6 +472,8 @@ def normalize_models(
             "model": model, "default_size": default_size, "features": features, "video_modes": modes,
             "parameters": parameters, "params": params_text,
         }
+        if template == "tensorart_tams":
+            row["lora_trigger_word"] = lora_trigger_word
         check(row)
         result.append(row)
     return result
@@ -517,6 +536,8 @@ def snapshot_for_preset(
         "features": list(preset["features"]), "video_modes": list(preset["video_modes"]),
         "parameters": parameters,
     }
+    if envelope["template_key"] == "tensorart_tams":
+        envelope["lora_trigger_word"] = str(preset.get("lora_trigger_word") or "").strip()
     # 与 validate_model_options 的「有界文本」规则对齐：控制字符快照不可重放，这里直接拒绝
     if not isinstance(envelope["model"], str) or any(ord(c) < 32 for c in envelope["model"]):
         raise ValueError("模型任务快照模型ID无效")
@@ -533,7 +554,8 @@ def validate_model_options(
 ) -> dict:
     """校验冻结外壳，不读取可变默认；允许注入完整凭据范围。"""
     required = {"preset_id", "name", "template_key", "model", "default_size", "features", "video_modes", "parameters"}
-    if not isinstance(value, dict) or set(value) != required:
+    allowed = required | {"lora_trigger_word"}
+    if not isinstance(value, dict) or set(value) not in (required, allowed):
         raise ValueError("模型任务快照字段不完整")
     check = _scoped_credential_check(owner, credential_check)
     check(value)
@@ -549,6 +571,10 @@ def validate_model_options(
     check((name.strip(), model.strip(), size.strip()))
     if not isinstance(template, str) or template not in PARAMETERS_BY_TEMPLATE or template_key and template != template_key:
         raise ValueError("模型任务快照接口无效")
+    if "lora_trigger_word" in value:
+        trigger = value["lora_trigger_word"]
+        if template != "tensorart_tams" or not isinstance(trigger, str) or len(trigger) > 500 or any(ord(char) < 32 for char in trigger):
+            raise ValueError("模型任务快照 LoRA 触发词无效")
     features, modes, parameters = value["features"], value["video_modes"], value["parameters"]
     if not isinstance(features, list) or not features or len(features) > len(FEATURES) or any(not isinstance(f, str) or f not in FEATURES for f in features):
         raise ValueError("模型任务快照功能列表无效")
@@ -912,7 +938,10 @@ def models_for_display(config: dict) -> dict[str, list[dict]]:
             for value in stored if isinstance(stored, list) else []:
                 source = _row_source(value)
                 if source.get("model"):
-                    rows.append({"model": source.get("model"), "name": source.get("name") or ""})
+                    row = {"model": source.get("model"), "name": source.get("name") or ""}
+                    if provider.get("template_key") == "tensorart_tams":
+                        row["lora_trigger_word"] = str(source.get("lora_trigger_word") or "")
+                    rows.append(row)
         result[provider_id] = public_rows(rows)
     return result
 

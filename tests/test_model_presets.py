@@ -554,6 +554,39 @@ def test_models_for_display_only_exposes_public_row_fields():
     assert "FAKE-account-key-A" not in json.dumps(display, ensure_ascii=False)
 
 
+def test_tams_model_row_trigger_round_trips_and_is_frozen_only_for_its_row():
+    owner = tams_provider(tams={"image": {"sdModel": "900", "lora": {"items": [{"loraModel": "901", "weight": 0.8}]}}})
+    owner["models"][0]["lora_trigger_word"] = "<qwen-style>"
+    owner["models"][1]["lora_trigger_word"] = "<k2-style>"
+    rows = normalize_models(owner)
+    assert rows[0]["lora_trigger_word"] == "<qwen-style>"
+    assert rows[1]["lora_trigger_word"] == "<k2-style>"
+    assert rows[0]["parameters"]["tams"]["image"]["lora"]["items"] == [{"loraModel": "901", "weight": 0.8}]
+    first = snapshot_for_preset(owner, rows[0], "generate_image").as_dict()
+    second = snapshot_for_preset(owner, rows[1], "generate_image").as_dict()
+    assert first["lora_trigger_word"] == "<qwen-style>"
+    assert second["lora_trigger_word"] == "<k2-style>"
+    assert "lora_trigger_word" not in first["parameters"]
+    assert normalize_models({"id": "old", "template_key": "tensorart_tams", "models": [{"model": "333", "name": "Old"}]})[0]["lora_trigger_word"] == ""
+
+
+def test_lora_trigger_is_not_accepted_for_non_tams_rows():
+    owner = provider("plain")
+    owner["models"][0]["lora_trigger_word"] = "<must-not-apply>"
+    with pytest.raises(ValueError, match="只适用于 TAMS"):
+        normalize_models(owner)
+
+
+def test_tams_trigger_validation_rejects_non_text_or_control_chars():
+    owner = tams_provider()
+    owner["models"][0]["lora_trigger_word"] = 7
+    with pytest.raises(ValueError, match="触发词"):
+        normalize_models(owner)
+    owner["models"][0]["lora_trigger_word"] = "bad\x00word"
+    with pytest.raises(ValueError, match="触发词"):
+        normalize_models(owner)
+
+
 def test_catalog_matches_server_group_order_and_never_carries_parameters_or_keys():
     cfg = config()
     result = model_catalog(cfg)

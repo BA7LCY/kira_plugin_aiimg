@@ -82,6 +82,21 @@ def _loras(value: Any, *, workspace: bool = False) -> dict:
     return lora
 
 
+def _prompt_with_lora_trigger(prompt: str, trigger_word: Any, tams: Any) -> str:
+    """仅在有效图片参数包含 LoRA 时追加该模型行的完整触发词。"""
+    if not isinstance(trigger_word, str):
+        return prompt
+    trigger = trigger_word.strip()
+    if not trigger or trigger in prompt:
+        return prompt
+    image = tams.get("image") if isinstance(tams, dict) else None
+    lora = image.get("lora") if isinstance(image, dict) else None
+    items = lora.get("items") if isinstance(lora, dict) else None
+    if not isinstance(items, list) or not items:
+        return prompt
+    return prompt.rstrip() + " " + trigger
+
+
 def _validate_video_inputs(mode: str, image_count: int, has_last_frame: bool, has_reference: bool) -> None:
     """校验 TAMS 原生模式与首尾帧、参考视频的输入组合。"""
     if mode not in {"", "auto", "text", "keyframe", "reference"}:
@@ -765,6 +780,10 @@ class TensorArtTAMSBackend(KeyPoolMixin, ImageBackend, VideoBackend):
             _settings = model_settings_view(self.settings, model_options, feature=kind)
         settings = self.settings if _settings is None else _settings
         tams = self.tams if _settings is None else _settings.tams
+        if kind == "image" and model_options is not None:
+            prompt = _prompt_with_lora_trigger(
+                prompt, model_options.get("lora_trigger_word", ""), tams
+            )
         model_kwargs = {"model_options": model_options, "_settings": _settings} if _settings is not None else {}
         parameters = (model_options or {}).get("parameters") or {}
         effective_seconds = seconds or (settings.seconds if _settings is not None and "seconds" in parameters else "")
